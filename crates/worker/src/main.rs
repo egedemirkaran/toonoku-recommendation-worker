@@ -48,8 +48,6 @@ enum Command {
     RecomputeUser {
         #[arg(long)]
         user_id: i32,
-        #[arg(long, default_value_t = false)]
-        force_llm: bool,
     },
 }
 
@@ -130,10 +128,8 @@ async fn main() -> Result<()> {
             info!(updated, failed, "Backfill completed");
             Ok(())
         }
-        Command::RecomputeUser { user_id, force_llm } => {
-            processor
-                .process_user_recommendations(user_id, force_llm)
-                .await?;
+        Command::RecomputeUser { user_id } => {
+            processor.process_user_recommendations(user_id).await?;
             info!(user_id, "User recommendation recompute completed");
             Ok(())
         }

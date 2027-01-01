@@ -5,7 +5,7 @@ use crate::bandit::{
 use crate::bayes::{calibrate_match_pct, compute_bayes_quality, CatalogPriors};
 use crate::clustering::{
     build_multi_interest_clusters, clusters_to_debug, score_candidate_against_clusters,
-    WeightedEmbeddingItem,
+    TasteCluster, WeightedEmbeddingItem,
 };
 use crate::decay::{
     compute_hybrid_decay, compute_normalized_series_read_weight, compute_personal_half_life_days,
@@ -599,7 +599,7 @@ pub fn score_and_explain(
     debug_candidates.extend(excluded_debug);
 
     let (fallback_archetype, fallback_feedback, fallback_tip) =
-        build_deterministic_persona(&taste_dna_axes, &dominant_genres);
+        build_deterministic_persona(&taste_dna_axes, &dominant_genres, &clusters);
 
     let selected_series_ids: Vec<i32> = selected_items.iter().map(|i| i.series_id).collect();
     let debug = UserSimulationDebug {
@@ -707,6 +707,7 @@ fn build_deterministic_reason(
 fn build_deterministic_persona(
     axes: &TasteDnaAxes,
     dominant_genres: &[String],
+    clusters: &[TasteCluster],
 ) -> (String, String, String) {
     let archetype = if axes.darkness >= 68 && axes.action >= 60 {
         "Gölge Avcısı"
@@ -718,8 +719,10 @@ fn build_deterministic_persona(
         "Neşeli Kaşif"
     } else if axes.darkness >= 65 {
         "Gizem Çözücü"
-    } else {
+    } else if clusters.len() >= 2 {
         "Çok Yönlü Kaşif"
+    } else {
+        "Özgün Okur"
     };
 
     let genre_text = if dominant_genres.is_empty() {
@@ -734,10 +737,26 @@ fn build_deterministic_persona(
             + " türüne"
     };
 
-    let feedback = format!(
-        "Okuma geçmişin {} doğal bir ilgin olduğunu gösteriyor. Aksiyon (%{}) ve duygusal derinlik (%{}) dengesi güçlü hikayelerde çok daha uzun süre kaldığın için listeni bu ritme göre oluşturduk.",
-        genre_text, axes.action, axes.emotional
-    );
+    let feedback = if clusters.len() >= 2 {
+        let cluster_labels = clusters
+            .iter()
+            .take(2)
+            .map(|c| c.label.as_str())
+            .collect::<Vec<_>>()
+            .join(" ve ");
+        format!(
+            "Okuma geçmişin {} odağında {} ayrı zevk ekseninde şekilleniyor. Aksiyon (%{}) ve duygusal derinlik (%{}) dengeni koruyarak iki dünyana da uyan serileri bir araya getirdik.",
+            cluster_labels,
+            clusters.len(),
+            axes.action,
+            axes.emotional
+        )
+    } else {
+        format!(
+            "Okuma geçmişin {} doğal bir ilgin olduğunu gösteriyor. Aksiyon (%{}) ve duygusal derinlik (%{}) dengesi güçlü hikayelerde çok daha uzun süre kaldığın için listeni bu ritme göre oluşturduk.",
+            genre_text, axes.action, axes.emotional
+        )
+    };
     let tip = "Son slottaki 'Sürpriz Keşif' serisine şans vererek farklı türlerde yeni favoriler yakalayabilirsin.".to_string();
 
     (archetype.to_string(), feedback, tip)

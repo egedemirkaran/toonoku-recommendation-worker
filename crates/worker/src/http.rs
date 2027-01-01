@@ -3,7 +3,7 @@ use crate::telemetry::RuntimeTelemetry;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use metrics_exporter_prometheus::PrometheusHandle;
 use redis::aio::ConnectionManager;
@@ -42,6 +42,7 @@ pub async fn serve_http(
         .route("/health/details", get(health_details))
         .route("/debug/simulate/{user_id}", get(debug_simulate_user))
         .route("/debug/bandit", get(debug_bandit_states))
+        .route("/compute/user/{user_id}", post(compute_user_sync))
         .route("/metrics", get(metrics_handler))
         .with_state(state);
 
@@ -163,6 +164,26 @@ async fn debug_bandit_states(State(state): State<HttpState>) -> impl IntoRespons
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": format!("{err:#}") })),
         ),
+    }
+}
+
+async fn compute_user_sync(
+    State(state): State<HttpState>,
+    Path(user_id): Path<i32>,
+) -> impl IntoResponse {
+    match state.processor.process_user_recommendations(user_id).await {
+        Ok(Some(snapshot)) => (StatusCode::OK, Json(json!({ "ok": true, "data": snapshot }))),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Catalog has no profiled series yet" })),
+        ),
+        Err(err) => {
+            warn!(user_id, error = %format!("{err:#}"), "Sync user compute failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("{err:#}") })),
+            )
+        }
     }
 }
 

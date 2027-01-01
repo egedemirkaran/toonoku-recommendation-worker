@@ -29,16 +29,6 @@ pub struct ChapterImagesGroup {
     pub urls: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct ExistingUserSnapshot {
-    pub status: String,
-    pub reader_archetype: String,
-    pub personal_feedback_text: String,
-    pub discovery_tip: String,
-    pub items: Vec<StoredRecommendationItem>,
-    pub model_used: String,
-}
-
 fn elapsed_hours(now: DateTime<Utc>, dt: NaiveDateTime) -> f64 {
     let mins = (now - dt.and_utc()).num_minutes().max(0) as f64;
     mins / 60.0
@@ -1148,44 +1138,6 @@ pub async fn upsert_bandit_model_state(pool: &PgPool, state: &BanditModelState) 
     {
         warn!(segment = %state.segment, error = %err, "Failed persisting RecommendationBanditState");
     }
-}
-
-pub async fn fetch_existing_user_snapshot(
-    pool: &PgPool,
-    user_id: i32,
-) -> Result<Option<ExistingUserSnapshot>> {
-    let row = sqlx::query(
-        r#"
-        SELECT
-            "status"::text AS status,
-            "readerArchetype",
-            "personalFeedbackText",
-            "discoveryTip",
-            "items",
-            "modelUsed"
-        FROM "UserRecommendationSnapshot"
-        WHERE "userId" = $1
-        "#,
-    )
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await?;
-
-    let Some(r) = row else {
-        return Ok(None);
-    };
-    let items_val: serde_json::Value = r.get("items");
-    let items: Vec<StoredRecommendationItem> =
-        serde_json::from_value(items_val).unwrap_or_default();
-
-    Ok(Some(ExistingUserSnapshot {
-        status: r.get("status"),
-        reader_archetype: r.get("readerArchetype"),
-        personal_feedback_text: r.get("personalFeedbackText"),
-        discovery_tip: r.get("discoveryTip"),
-        items,
-        model_used: r.get("modelUsed"),
-    }))
 }
 
 pub async fn upsert_user_snapshot(

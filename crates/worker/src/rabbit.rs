@@ -319,8 +319,7 @@ async fn handle_user_delivery(
     match parsed {
         Ok(env) => {
             let uid = env.payload.user_id;
-            let force_llm = env.payload.force_llm;
-            match processor.process_user_recommendations(uid, force_llm).await {
+            match processor.process_user_recommendations(uid).await {
                 Ok(_) => {
                     let _ = delivery.ack(BasicAckOptions::default()).await;
                 }

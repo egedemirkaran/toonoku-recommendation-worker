@@ -1,9 +1,8 @@
 use crate::budget::BudgetTracker;
-use crate::types::{CatalogSeriesEntry, StoredRecommendationItem, TasteDnaAxes};
 use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
 use secrecy::{ExposeSecret, SecretString};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
@@ -76,23 +75,6 @@ pub fn normalize_visual_format(raw: &str) -> String {
         "SINGLE_PANEL_MINI" => "SINGLE_PANEL_MINI".to_string(),
         _ => "MIXED".to_string(),
     }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GeminiPersonalFeedback {
-    pub reader_archetype: String,
-    pub personal_feedback_text: String,
-    pub discovery_tip: String,
-    #[serde(default)]
-    pub reasons: Vec<GeminiSeriesReason>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GeminiSeriesReason {
-    pub series_id: i32,
-    pub reason_text: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -348,118 +330,6 @@ impl GeminiClient {
             .await
             .context("Failed decoding Gemini embedContent response")?;
         Ok(parsed.embedding.map(|e| e.values))
-    }
-
-    pub async fn generate_personal_feedback(
-        &self,
-        taste_dna: &TasteDnaAxes,
-        top_read_titles: &[String],
-        dominant_genres: &[String],
-        selected_items: &[StoredRecommendationItem],
-        catalog_lookup: &std::collections::HashMap<i32, &CatalogSeriesEntry>,
-    ) -> Result<Option<GeminiPersonalFeedback>> {
-        let Some(key) = &self.api_key else {
-            return Ok(None);
-        };
-        if !self.budget.can_spend().await {
-            warn!("Daily AI USD cap reached; skipping Gemini personal feedback copy");
-            return Ok(None);
-        }
-
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct CandidateBrief<'a> {
-            series_id: i32,
-            title: &'a str,
-            status: &'a str,
-            visual_format: &'a str,
-            chapters_count: i64,
-            is_wildcard: bool,
-            match_pct: i32,
-            tropes: &'a [String],
-            moods: &'a [String],
-            summary: &'a str,
-        }
-
-        let briefs: Vec<CandidateBrief<'_>> = selected_items
-            .iter()
-            .filter_map(|item| {
-                let entry = catalog_lookup.get(&item.series_id)?;
-                Some(CandidateBrief {
-                    series_id: item.series_id,
-                    title: &entry.meta.title,
-                    status: &entry.meta.status,
-                    visual_format: &entry.profile.visual_format,
-                    chapters_count: entry.meta.chapters_count,
-                    is_wildcard: item.is_wildcard,
-                    match_pct: item.match_pct,
-                    tropes: &entry.profile.tropes,
-                    moods: &entry.profile.moods,
-                    summary: &entry.profile.spoiler_free_summary,
-                })
-            })
-            .collect();
-
-        let context_json = serde_json::to_string(&json!({
-            "tasteDnaAxes": taste_dna,
-            "topReadSeries": top_read_titles,
-            "dominantGenres": dominant_genres,
-            "selectedRecommendations": briefs
-        }))?;
-
-        let prompt = format!(
-            "Sen Toonoku'nun samimi, zeki ve spoiler vermeyen Türkçe okur danışmanısın.\n\
-            Aşağıdaki kullanıcı okuma profili ve seçilmiş 6 öneri serisi için YALNIZCA geçerli JSON döndür:\n\
-            - readerArchetype: 2-3 kelimelik akılda kalıcı Türkçe okur arketipi (ör. 'Karanlık Stratejist', 'Epik Dünya Gezgini')\n\
-            - personalFeedbackText: 2-3 cümlelik sıcak, kişiselleştirilmiş Türkçe okuma analizi\n\
-            - discoveryTip: 1 cümlelik kısa keşif önerisi\n\
-            - reasons: her seriesId için 1-2 cümlelik (maks 160 karakter) kişiselleştirilmiş Türkçe neden cümlesi (isWildcard=true olan için 'konfor alanı dışı sürpriz' vurgusu yap; status='COMPLETED' ise tek oturuşta bitirilebilir olduğuna değinebilirsin)\n\n\
-            Girdi JSON:\n{context_json}\n\n\
-            Çıktı JSON şeması:\n\
-            {{\"readerArchetype\":\"...\",\"personalFeedbackText\":\"...\",\"discoveryTip\":\"...\",\"reasons\":[{{\"seriesId\":1,\"reasonText\":\"...\"}}]}}"
-        );
-
-        let url = format!("{}/{}:generateContent", GEMINI_API_BASE, self.model);
-        let body = json!({
-            "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
-            "generationConfig": {
-                "responseMimeType": "application/json",
-                "temperature": 0.45,
-                "maxOutputTokens": 1400
-            }
-        });
-
-        let resp = self
-            .post_json_with_retry(
-                &url,
-                key,
-                &body,
-                Duration::from_secs(30),
-                "personal_feedback",
-            )
-            .await?;
-
-        let parsed: GenerateContentResponse = resp
-            .json()
-            .await
-            .context("Failed decoding Gemini personal feedback JSON")?;
-
-        if let Some(usage) = &parsed.usage_metadata {
-            self.budget
-                .record_flash_lite_usage(
-                    usage.prompt_token_count.unwrap_or(0),
-                    usage.candidates_token_count.unwrap_or(0),
-                )
-                .await;
-        }
-
-        let text = extract_candidate_text(&parsed)
-            .ok_or_else(|| anyhow!("Gemini returned empty personal feedback text"))?;
-        let cleaned = strip_markdown_fences(&text);
-        let feedback: GeminiPersonalFeedback =
-            serde_json::from_str(cleaned).context("Failed parsing Gemini feedback JSON")?;
-
-        Ok(Some(feedback))
     }
 }
 

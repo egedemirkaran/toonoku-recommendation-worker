@@ -398,12 +398,11 @@ impl RecommendationProcessor {
     pub async fn process_user_recommendations(
         &self,
         user_id: i32,
-        force_llm: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<UserSnapshotCachePayload>> {
         let started = Instant::now();
         self.telemetry.inc_user_in_flight();
         let res = self
-            .process_user_recommendations_inner(user_id, force_llm, started)
+            .process_user_recommendations_inner(user_id, started)
             .await;
         self.telemetry.dec_user_in_flight();
         if let Err(err) = &res {
@@ -411,7 +410,7 @@ impl RecommendationProcessor {
                 user_id,
                 "error",
                 started.elapsed().as_millis() as u64,
-                self.gemini.model_name(),
+                "recsys-engine-v2",
                 format!("{err:#}"),
             );
         }
@@ -421,119 +420,26 @@ impl RecommendationProcessor {
     async fn process_user_recommendations_inner(
         &self,
         user_id: i32,
-        force_llm: bool,
         started: Instant,
-    ) -> Result<()> {
+    ) -> Result<Option<UserSnapshotCachePayload>> {
         let (catalog, bipartite_graph, bandit_models) = self.get_cached_engine_context().await?;
         if catalog.is_empty() {
             warn!(
                 user_id,
                 "No profiled series in catalog yet; skipping recommendation compute"
             );
-            return Ok(());
+            return Ok(None);
         }
 
-        let (bundle, existing_snapshot) = tokio::try_join!(
-            db::fetch_user_signals(&self.pool, user_id),
-            db::fetch_existing_user_snapshot(&self.pool, user_id)
-        )?;
+        let bundle = db::fetch_user_signals(&self.pool, user_id).await?;
         let math_res = score_and_explain(&bundle, &catalog, &bipartite_graph, &bandit_models);
 
-        let catalog_lookup: HashMap<i32, &CatalogSeriesEntry> =
-            catalog.iter().map(|c| (c.meta.id, c)).collect();
-
-        let top_read_titles: Vec<String> = bundle
-            .read_series_ids
-            .iter()
-            .filter_map(|sid| catalog_lookup.get(sid).map(|c| c.meta.title.clone()))
-            .take(6)
-            .collect();
-
-        let mut items = math_res.items;
-        let mut reader_archetype = math_res.fallback_archetype;
-        let mut personal_feedback_text = math_res.fallback_feedback;
-        let mut discovery_tip = math_res.fallback_tip;
-        let mut model_used = "math-fallback".to_string();
-        let mut status = "FALLBACK".to_string();
-        let mut reused_existing_copy = false;
-
-        if !force_llm {
-            if let Some(prev) = existing_snapshot.as_ref() {
-                let prev_ids: Vec<i32> = prev.items.iter().map(|i| i.series_id).collect();
-                let next_ids: Vec<i32> = items.iter().map(|i| i.series_id).collect();
-                if prev.status == "READY"
-                    && prev.model_used != "math-fallback"
-                    && !next_ids.is_empty()
-                    && prev_ids == next_ids
-                {
-                    let prev_reason_by_id: HashMap<i32, &str> = prev
-                        .items
-                        .iter()
-                        .map(|i| (i.series_id, i.reason_text.as_str()))
-                        .collect();
-                    for item in &mut items {
-                        if let Some(r) = prev_reason_by_id.get(&item.series_id) {
-                            if !r.trim().is_empty() {
-                                item.reason_text = (*r).to_string();
-                            }
-                        }
-                    }
-                    reader_archetype = prev.reader_archetype.clone();
-                    personal_feedback_text = prev.personal_feedback_text.clone();
-                    discovery_tip = prev.discovery_tip.clone();
-                    model_used = prev.model_used.clone();
-                    status = "READY".to_string();
-                    reused_existing_copy = true;
-                }
-            }
-        }
-
-        if !reused_existing_copy && !items.is_empty() {
-            match self
-                .gemini
-                .generate_personal_feedback(
-                    &math_res.taste_dna_axes,
-                    &top_read_titles,
-                    &math_res.dominant_genres,
-                    &items,
-                    &catalog_lookup,
-                )
-                .await
-            {
-                Ok(Some(copy)) => {
-                    if !copy.reader_archetype.trim().is_empty() {
-                        reader_archetype = copy.reader_archetype.trim().to_string();
-                    }
-                    if !copy.personal_feedback_text.trim().is_empty() {
-                        personal_feedback_text = copy.personal_feedback_text.trim().to_string();
-                    }
-                    if !copy.discovery_tip.trim().is_empty() {
-                        discovery_tip = copy.discovery_tip.trim().to_string();
-                    }
-                    let reason_by_id: HashMap<i32, String> = copy
-                        .reasons
-                        .into_iter()
-                        .map(|r| (r.series_id, r.reason_text))
-                        .collect();
-                    for item in &mut items {
-                        if let Some(r) = reason_by_id.get(&item.series_id) {
-                            if !r.trim().is_empty() {
-                                item.reason_text = r.trim().to_string();
-                            }
-                        }
-                    }
-                    model_used = self.gemini.model_name().to_string();
-                    status = "READY".to_string();
-                }
-                Ok(None) => {
-                    status = "READY".to_string();
-                }
-                Err(err) => {
-                    warn!(user_id, error = %err, "Gemini personal feedback failed; serving deterministic Turkish copy");
-                    status = "FALLBACK".to_string();
-                }
-            }
-        }
+        let items = math_res.items;
+        let reader_archetype = math_res.fallback_archetype;
+        let personal_feedback_text = math_res.fallback_feedback;
+        let discovery_tip = math_res.fallback_tip;
+        let model_used = "recsys-engine-v2".to_string();
+        let status = "READY".to_string();
 
         let now = Utc::now();
         let expires_at = now + Duration::hours(24);
@@ -554,7 +460,7 @@ impl RecommendationProcessor {
         .await?;
 
         let cache_payload = UserSnapshotCachePayload {
-            status: status.clone(),
+            status,
             reader_archetype: reader_archetype.clone(),
             personal_feedback_text,
             discovery_tip,
@@ -576,20 +482,15 @@ impl RecommendationProcessor {
         metrics::counter!("ai_user_recommendations_computed_total").increment(1);
         self.telemetry.record_user_event(
             user_id,
-            if reused_existing_copy { "reused" } else { "ok" },
+            "ok",
             started.elapsed().as_millis() as u64,
             &model_used,
             format!(
-                "{} · {} öneri · {} küme · λ={:.2}{}",
+                "{} · {} öneri · {} küme · λ={:.2}",
                 reader_archetype,
                 cache_payload.items.len(),
                 math_res.debug.clusters.len(),
                 math_res.debug.dynamic_mmr_lambda,
-                if reused_existing_copy {
-                    " ($0 reuse)"
-                } else {
-                    ""
-                }
             ),
         );
         info!(
@@ -599,10 +500,10 @@ impl RecommendationProcessor {
             mmr_lambda = math_res.debug.dynamic_mmr_lambda,
             model = %cache_payload.model_used,
             items = cache_payload.items.len(),
-            reused_existing_copy,
+            elapsed_ms = started.elapsed().as_millis() as u64,
             "UserRecommendationSnapshot updated"
         );
-        Ok(())
+        Ok(Some(cache_payload))
     }
 
     pub async fn backfill_series(&self, force: bool) -> Result<(usize, usize)> {
