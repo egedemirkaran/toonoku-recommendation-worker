@@ -4,7 +4,7 @@ use crate::types::{
     UserSignalBundle,
 };
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use sqlx::{PgPool, Row};
 use std::collections::{HashMap, HashSet};
 
@@ -26,6 +26,16 @@ pub struct ChapterImagesGroup {
     pub chapter_id: i32,
     pub title: String,
     pub urls: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExistingUserSnapshot {
+    pub status: String,
+    pub reader_archetype: String,
+    pub personal_feedback_text: String,
+    pub discovery_tip: String,
+    pub items: Vec<StoredRecommendationItem>,
+    pub model_used: String,
 }
 
 pub async fn fetch_series_for_profiling(
@@ -106,7 +116,11 @@ pub async fn fetch_series_for_profiling(
     let author_id: i32 = row.get("authorId");
     let author_roles: Vec<String> = row.get("author_roles");
     let collaborator_ids: Vec<i32> = row.get("collaborator_ids");
-    let effective_creator_ids = resolve_effective_creators(author_id, &author_roles, &collaborator_ids);
+    let effective_creator_ids =
+        resolve_effective_creators(author_id, &author_roles, &collaborator_ids);
+    let latest_chapter_at = row
+        .get::<Option<NaiveDateTime>, _>("latest_chapter_at")
+        .map(|ndt| ndt.and_utc());
 
     let meta = SeriesMetadata {
         id: row.get("id"),
@@ -122,7 +136,7 @@ pub async fn fetch_series_for_profiling(
         chapters_count,
         total_images_count,
         avg_images_per_chapter,
-        latest_chapter_at: row.get("latest_chapter_at"),
+        latest_chapter_at,
     };
 
     // Fetch up to 120 published chapters so page-by-page series (e.g. 60+ chapters) are evenly covered
@@ -261,7 +275,6 @@ pub fn select_adaptive_series_images(
         return (selected, 0);
     }
 
-    // Filter out Ch1 cover/announcement if other chapters with images exist
     let start_idx = if chapters.len() > 1
         && is_cover_or_announcement_chapter(&chapters[0], cover_url)
         && chapters[1..].iter().any(|c| !c.urls.is_empty())
@@ -271,7 +284,6 @@ pub fn select_adaptive_series_images(
         0
     };
 
-    // Build flattened list of (chapter_id, url) while applying the once-only Page 0 disclaimer rule
     let mut seen_multi_page_intro = false;
     let mut story_entries: Vec<(i32, String)> = Vec::new();
 
@@ -305,7 +317,6 @@ pub fn select_adaptive_series_images(
         let opening_budget = OPENING_ZONE_SLOTS.min(story_budget);
         let dev_budget = story_budget.saturating_sub(opening_budget);
 
-        // Determine split point: first ~35% of story entries (at least opening_budget entries)
         let opening_pool_end = ((story_entries.len() as f64 * 0.35).ceil() as usize)
             .max(opening_budget)
             .min(story_entries.len().saturating_sub(dev_budget));
@@ -333,10 +344,10 @@ pub fn select_adaptive_series_images(
 pub async fn fetch_existing_profile_hash(
     pool: &PgPool,
     series_id: i32,
-) -> Result<Option<(String, i32)>> {
+) -> Result<Option<(String, i32, String)>> {
     let row = sqlx::query(
         r#"
-        SELECT "contentHash", "sampledChaptersCount"
+        SELECT "contentHash", "sampledChaptersCount", "modelVersion"
         FROM "SeriesAiProfile"
         WHERE "seriesId" = $1
         "#,
@@ -345,7 +356,13 @@ pub async fn fetch_existing_profile_hash(
     .fetch_optional(pool)
     .await?;
 
-    Ok(row.map(|r| (r.get("contentHash"), r.get("sampledChaptersCount"))))
+    Ok(row.map(|r| {
+        (
+            r.get("contentHash"),
+            r.get("sampledChaptersCount"),
+            r.get("modelVersion"),
+        )
+    }))
 }
 
 pub async fn upsert_series_ai_profile(pool: &PgPool, profile: &SeriesAiProfileData) -> Result<()> {
@@ -559,8 +576,8 @@ pub async fn fetch_profiled_catalog(pool: &PgPool) -> Result<Vec<CatalogSeriesEn
         SELECT
             v1."seriesId",
             v1.readers AS ch1_readers,
-            COALESCE(v2.readers, 0.0) AS ch2_readers,
-            COALESCE(v5.readers, 0.0) AS ch5_readers
+            COALESCE(v2.readers, 0.0::float8) AS ch2_readers,
+            COALESCE(v5.readers, 0.0::float8) AS ch5_readers
         FROM ch_views v1
         LEFT JOIN ch_views v2 ON v2."seriesId" = v1."seriesId" AND v2."order" = 2
         LEFT JOIN ch_views v5 ON v5."seriesId" = v1."seriesId" AND v5."order" = 5
@@ -593,13 +610,15 @@ pub async fn fetch_profiled_catalog(pool: &PgPool) -> Result<Vec<CatalogSeriesEn
         let collaborator_ids: Vec<i32> = r.get("collaborator_ids");
         let effective_creator_ids =
             resolve_effective_creators(author_id, &author_roles, &collaborator_ids);
+        let latest_chapter_at = r
+            .get::<Option<NaiveDateTime>, _>("latest_chapter_at")
+            .map(|ndt| ndt.and_utc());
 
         let (ch1, ch2, ch5) = retention_map
             .get(&series_id)
             .copied()
             .unwrap_or((10.0, 4.0, 2.0));
 
-        // Format-fair retention: 1-2 image/chapter series use Ch1->Ch5 when >=5 chapters exist
         let retention_rate = if ch1 <= 0.0 {
             0.38
         } else if avg_images_per_chapter <= 2.0 && chapters_count >= 5 {
@@ -638,7 +657,7 @@ pub async fn fetch_profiled_catalog(pool: &PgPool) -> Result<Vec<CatalogSeriesEn
                 chapters_count,
                 total_images_count,
                 avg_images_per_chapter,
-                latest_chapter_at: r.get("latest_chapter_at"),
+                latest_chapter_at,
             },
             profile: SeriesAiProfileData {
                 series_id,
@@ -752,7 +771,7 @@ pub async fn fetch_user_signals(pool: &PgPool, user_id: i32) -> Result<UserSigna
         .fetch_optional(pool)
         .await?
     {
-        let fav_ids: Vec<i32> = fav_row.get("favoriteSeriesIds");
+        let fav_ids: Vec<i32> = fav_row.try_get("favoriteSeriesIds").unwrap_or_default();
         for sid in fav_ids {
             read_series_set.insert(sid);
             signals.push(UserSignal {
@@ -764,7 +783,7 @@ pub async fn fetch_user_signals(pool: &PgPool, user_id: i32) -> Result<UserSigna
         }
     }
 
-    // 2. Aggregated per-series ChapterReadTelemetry (normalized logarithmically in math.rs so 60-page series never drown long webtoons)
+    // 2. Aggregated per-series ChapterReadTelemetry (Prisma timestamp without time zone -> NaiveDateTime)
     let tel_rows = sqlx::query(
         r#"
         SELECT
@@ -786,7 +805,7 @@ pub async fn fetch_user_signals(pool: &PgPool, user_id: i32) -> Result<UserSigna
     let mut read_summaries: Vec<UserSeriesReadSummary> = Vec::with_capacity(tel_rows.len());
     for r in tel_rows {
         let sid: i32 = r.get("seriesId");
-        let latest_read: DateTime<Utc> = r.get("latest_read_at");
+        let latest_read: NaiveDateTime = r.get("latest_read_at");
         read_series_set.insert(sid);
         telemetry_series_ids.insert(sid);
         read_summaries.push(UserSeriesReadSummary {
@@ -794,11 +813,11 @@ pub async fn fetch_user_signals(pool: &PgPool, user_id: i32) -> Result<UserSigna
             completed_chapters: r.get("completed_chapters"),
             total_dwell_seconds: r.get("total_dwell_seconds"),
             early_bounce_chapters: r.get("early_bounce_chapters"),
-            latest_age_days: (now - latest_read).num_days().max(0) as f64,
+            latest_age_days: (now - latest_read.and_utc()).num_days().max(0) as f64,
         });
     }
 
-    // 3. Historical Views (for series read before telemetry rollout, aggregated per series with chapter count)
+    // 3. Historical Views (for series read before telemetry rollout, aggregated per series)
     let view_rows = sqlx::query(
         r#"
         SELECT
@@ -818,7 +837,7 @@ pub async fn fetch_user_signals(pool: &PgPool, user_id: i32) -> Result<UserSigna
     for r in view_rows {
         let sid: i32 = r.get("seriesId");
         let chapters_viewed: i32 = r.get("chapters_viewed");
-        let last_seen: DateTime<Utc> = r.get("last_seen");
+        let last_seen: NaiveDateTime = r.get("last_seen");
         read_series_set.insert(sid);
         if !telemetry_series_ids.contains(&sid) {
             read_summaries.push(UserSeriesReadSummary {
@@ -826,7 +845,7 @@ pub async fn fetch_user_signals(pool: &PgPool, user_id: i32) -> Result<UserSigna
                 completed_chapters: chapters_viewed.max(1),
                 total_dwell_seconds: 0,
                 early_bounce_chapters: 0,
-                latest_age_days: (now - last_seen).num_days().max(0) as f64,
+                latest_age_days: (now - last_seen.and_utc()).num_days().max(0) as f64,
             });
         }
     }
@@ -841,11 +860,11 @@ pub async fn fetch_user_signals(pool: &PgPool, user_id: i32) -> Result<UserSigna
 
     for r in bookmark_rows {
         let sid: i32 = r.get("seriesId");
-        let created_at: DateTime<Utc> = r.get("createdAt");
+        let created_at: NaiveDateTime = r.get("createdAt");
         signals.push(UserSignal {
             series_id: sid,
             weight: 2.2,
-            age_days: (now - created_at).num_days().max(0) as f64,
+            age_days: (now - created_at.and_utc()).num_days().max(0) as f64,
             is_negative: false,
         });
     }
@@ -867,12 +886,12 @@ pub async fn fetch_user_signals(pool: &PgPool, user_id: i32) -> Result<UserSigna
     for r in like_rows {
         let sid: i32 = r.get("seriesId");
         let like_type: String = r.get("like_type");
-        let latest_at: DateTime<Utc> = r.get("latest_at");
+        let latest_at: NaiveDateTime = r.get("latest_at");
         let is_dislike = like_type == "DISLIKE";
         signals.push(UserSignal {
             series_id: sid,
             weight: if is_dislike { 2.5 } else { 1.6 },
-            age_days: (now - latest_at).num_days().max(0) as f64,
+            age_days: (now - latest_at.and_utc()).num_days().max(0) as f64,
             is_negative: is_dislike,
         });
     }
@@ -893,12 +912,12 @@ pub async fn fetch_user_signals(pool: &PgPool, user_id: i32) -> Result<UserSigna
 
     for r in comment_rows {
         let sid: Option<i32> = r.get("sid");
-        let created_at: DateTime<Utc> = r.get("created_at");
+        let created_at: NaiveDateTime = r.get("created_at");
         if let Some(series_id) = sid {
             signals.push(UserSignal {
                 series_id,
                 weight: 1.3,
-                age_days: (now - created_at).num_days().max(0) as f64,
+                age_days: (now - created_at.and_utc()).num_days().max(0) as f64,
                 is_negative: false,
             });
         }
@@ -919,8 +938,10 @@ pub async fn fetch_user_signals(pool: &PgPool, user_id: i32) -> Result<UserSigna
     for r in fb_rows {
         let sid: i32 = r.get("seriesId");
         let action: String = r.get("action");
-        let cooldown: Option<DateTime<Utc>> = r.get("cooldownUntil");
-        let updated_at: DateTime<Utc> = r.get("updatedAt");
+        let cooldown = r
+            .get::<Option<NaiveDateTime>, _>("cooldownUntil")
+            .map(|ndt| ndt.and_utc());
+        let updated_at: NaiveDateTime = r.get("updatedAt");
         if action == "NOT_INTERESTED" {
             if cooldown.map(|dt| dt > now).unwrap_or(true) {
                 dismissed_series_ids.push(sid);
@@ -928,14 +949,14 @@ pub async fn fetch_user_signals(pool: &PgPool, user_id: i32) -> Result<UserSigna
             signals.push(UserSignal {
                 series_id: sid,
                 weight: 3.0,
-                age_days: (now - updated_at).num_days().max(0) as f64,
+                age_days: (now - updated_at.and_utc()).num_days().max(0) as f64,
                 is_negative: true,
             });
         } else if action == "INTERESTED" {
             signals.push(UserSignal {
                 series_id: sid,
                 weight: 1.5,
-                age_days: (now - updated_at).num_days().max(0) as f64,
+                age_days: (now - updated_at.and_utc()).num_days().max(0) as f64,
                 is_negative: false,
             });
         }
@@ -967,6 +988,44 @@ pub async fn fetch_user_signals(pool: &PgPool, user_id: i32) -> Result<UserSigna
         dismissed_series_ids,
         preferences,
     })
+}
+
+pub async fn fetch_existing_user_snapshot(
+    pool: &PgPool,
+    user_id: i32,
+) -> Result<Option<ExistingUserSnapshot>> {
+    let row = sqlx::query(
+        r#"
+        SELECT
+            "status"::text AS status,
+            "readerArchetype",
+            "personalFeedbackText",
+            "discoveryTip",
+            "items",
+            "modelUsed"
+        FROM "UserRecommendationSnapshot"
+        WHERE "userId" = $1
+        "#,
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(r) = row else {
+        return Ok(None);
+    };
+    let items_val: serde_json::Value = r.get("items");
+    let items: Vec<StoredRecommendationItem> =
+        serde_json::from_value(items_val).unwrap_or_default();
+
+    Ok(Some(ExistingUserSnapshot {
+        status: r.get("status"),
+        reader_archetype: r.get("readerArchetype"),
+        personal_feedback_text: r.get("personalFeedbackText"),
+        discovery_tip: r.get("discoveryTip"),
+        items,
+        model_used: r.get("modelUsed"),
+    }))
 }
 
 pub async fn upsert_user_snapshot(
@@ -1025,8 +1084,8 @@ pub async fn upsert_user_snapshot(
     .bind(axes_json)
     .bind(items_json)
     .bind(model_used)
-    .bind(generated_at)
-    .bind(expires_at)
+    .bind(generated_at.naive_utc())
+    .bind(expires_at.naive_utc())
     .execute(pool)
     .await
     .context("Failed upserting UserRecommendationSnapshot")?;
@@ -1059,7 +1118,7 @@ mod tests {
             urls: (1..=10).map(|i| format!("https://cdn/ch1-{i}.webp")).collect(),
         };
         let (urls, ch_count) = select_adaptive_series_images(Some("https://cdn/cover.webp"), &[ch1], 30);
-        assert_eq!(urls.len(), 11); // 1 cover + all 10 story images
+        assert_eq!(urls.len(), 11);
         assert_eq!(ch_count, 1);
     }
 
@@ -1081,7 +1140,6 @@ mod tests {
         assert_eq!(urls.len(), 30);
         assert_eq!(ch_count, 29);
         assert!(!urls.iter().any(|u| u.contains("ch1-cover")));
-        // Should sample from both early and late chapters
         assert!(urls.iter().any(|u| u.contains("page-2")));
         assert!(urls.iter().any(|u| u.contains("page-5")));
         assert!(urls.iter().any(|u| u.contains("page-50") || u.contains("page-55") || u.contains("page-58")));
@@ -1098,7 +1156,6 @@ mod tests {
             .collect();
         let (urls, _) = select_adaptive_series_images(Some("https://cdn/cover.webp"), &chapters, 30);
         assert_eq!(urls.len(), 30);
-        // Ch1 page 0 kept once (+18 disclaimer), Ch2..Ch6 page 0 skipped
         assert!(urls.iter().any(|u| u == "https://cdn/ch1-p0.webp"));
         assert!(!urls.iter().any(|u| u == "https://cdn/ch2-p0.webp"));
         assert!(!urls.iter().any(|u| u == "https://cdn/ch3-p0.webp"));
@@ -1107,11 +1164,8 @@ mod tests {
     #[test]
     fn effective_creators_excludes_owner_publisher_account() {
         let owner_roles = vec!["USER".to_string(), "OWNER".to_string()];
-        // Platform flagship series uploaded by @toonokuofficial (#2) with artist @Dilab (#77)
         assert_eq!(resolve_effective_creators(2, &owner_roles, &[77]), vec![77]);
-        // Platform series without accepted collaborator -> no false shared creator grouping
         assert!(resolve_effective_creators(2, &owner_roles, &[]).is_empty());
-        // Regular indie creator (#14) with co-artist (#99)
         let user_roles = vec!["USER".to_string()];
         assert_eq!(resolve_effective_creators(14, &user_roles, &[99]), vec![99, 14]);
     }

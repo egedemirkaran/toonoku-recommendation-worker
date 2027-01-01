@@ -1,6 +1,6 @@
 [package]
 name = "recommendation-worker"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 publish = false
 
@@ -28,14 +28,11 @@ sqlx = { version = "0.8", default-features = false, features = [
     "json",
     "postgres",
     "runtime-tokio-rustls",
-    "uuid",
 ] }
-thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-uuid = { version = "1", features = ["serde", "v4"] }
 
 [profile.release]
 codegen-units = 1

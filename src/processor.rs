@@ -2,19 +2,34 @@ use crate::db::{self, MAX_SAMPLED_IMAGES};
 use crate::gemini::{deterministic_fallback_embedding, normalize_visual_format, GeminiClient};
 use crate::image_prep::download_and_prepare_tiles;
 use crate::math::{genre_to_turkish, score_and_select_candidates};
-use crate::types::{CatalogSeriesEntry, SeriesAiProfileData, UserSnapshotCachePayload};
+use crate::telemetry::RuntimeTelemetry;
+use crate::types::{
+    CatalogSeriesEntry, CoReadershipMap, SeriesAiProfileData, UserSnapshotCachePayload,
+};
 use anyhow::Result;
 use chrono::{Duration, Utc};
+use futures_util::stream::{self, StreamExt};
 use redis::aio::ConnectionManager;
 use redis::AsyncCommands;
 use reqwest::Client;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 const REDIS_USER_REC_PREFIX: &str = "ai:rec:user:";
 const REDIS_USER_REC_TTL_SECONDS: u64 = 24 * 3600;
+pub const CATALOG_CACHE_TTL_SECONDS: u64 = 60;
+const IMAGE_DOWNLOAD_CONCURRENCY: usize = 6;
+
+struct CachedCatalog {
+    catalog: Arc<Vec<CatalogSeriesEntry>>,
+    co_readership: Arc<CoReadershipMap>,
+    fetched_at: Instant,
+}
 
 #[derive(Clone)]
 pub struct RecommendationProcessor {
@@ -22,6 +37,8 @@ pub struct RecommendationProcessor {
     redis: ConnectionManager,
     http: Client,
     gemini: GeminiClient,
+    telemetry: Arc<RuntimeTelemetry>,
+    catalog_cache: Arc<RwLock<Option<CachedCatalog>>>,
 }
 
 impl RecommendationProcessor {
@@ -30,18 +47,93 @@ impl RecommendationProcessor {
         redis: ConnectionManager,
         http: Client,
         gemini: GeminiClient,
+        telemetry: Arc<RuntimeTelemetry>,
     ) -> Self {
         Self {
             pool,
             redis,
             http,
             gemini,
+            telemetry,
+            catalog_cache: Arc::new(RwLock::new(None)),
         }
     }
 
+    pub fn telemetry(&self) -> &Arc<RuntimeTelemetry> {
+        &self.telemetry
+    }
+
+    async fn get_cached_catalog_and_co_read(
+        &self,
+    ) -> Result<(Arc<Vec<CatalogSeriesEntry>>, Arc<CoReadershipMap>)> {
+        {
+            let guard = self.catalog_cache.read().await;
+            if let Some(cached) = guard.as_ref() {
+                if cached.fetched_at.elapsed().as_secs() < CATALOG_CACHE_TTL_SECONDS {
+                    return Ok((cached.catalog.clone(), cached.co_readership.clone()));
+                }
+            }
+        }
+
+        let (catalog, co_readership) = tokio::try_join!(
+            db::fetch_profiled_catalog(&self.pool),
+            db::fetch_co_readership_matrix(&self.pool)
+        )?;
+        let catalog_arc = Arc::new(catalog);
+        let co_arc = Arc::new(co_readership);
+
+        self.telemetry
+            .update_catalog_cache(catalog_arc.len(), co_arc.len());
+
+        let mut guard = self.catalog_cache.write().await;
+        *guard = Some(CachedCatalog {
+            catalog: catalog_arc.clone(),
+            co_readership: co_arc.clone(),
+            fetched_at: Instant::now(),
+        });
+        Ok((catalog_arc, co_arc))
+    }
+
+    async fn invalidate_catalog_cache(&self) {
+        let mut guard = self.catalog_cache.write().await;
+        *guard = None;
+        self.telemetry.clear_catalog_cache();
+    }
+
     pub async fn process_series_profile(&self, series_id: i32, force: bool) -> Result<bool> {
+        let started = Instant::now();
+        self.telemetry.inc_series_in_flight();
+        let res = self.process_series_profile_inner(series_id, force, started).await;
+        self.telemetry.dec_series_in_flight();
+        if let Err(err) = &res {
+            self.telemetry.record_series_event(
+                series_id,
+                "error",
+                started.elapsed().as_millis() as u64,
+                self.gemini.model_name(),
+                0,
+                err.to_string(),
+            );
+        }
+        res
+    }
+
+    async fn process_series_profile_inner(
+        &self,
+        series_id: i32,
+        force: bool,
+        started: Instant,
+    ) -> Result<bool> {
         let Some(sample) = db::fetch_series_for_profiling(&self.pool, series_id).await? else {
             info!(series_id, "Series not verified/visible; skipping AI profile");
+            self.telemetry.record_series_event(
+                series_id,
+                "skipped",
+                started.elapsed().as_millis() as u64,
+                "-",
+                0,
+                "unverified_or_hidden",
+            );
             return Ok(false);
         };
 
@@ -54,51 +146,81 @@ impl RecommendationProcessor {
         );
 
         if !force {
-            if let Some((existing_hash, existing_sampled)) =
+            if let Some((existing_hash, existing_sampled, existing_model)) =
                 db::fetch_existing_profile_hash(&self.pool, series_id).await?
             {
-                // Re-profile on every chapter for first 5 chapters; every 5 chapters for 6..=20; every 15 after 20
+                let needs_upgrade_from_fallback =
+                    self.gemini.is_configured() && existing_model == "metadata-fallback";
                 let is_incremental_milestone = sample.meta.chapters_count <= 5
                     || (sample.meta.chapters_count <= 20 && sample.meta.chapters_count % 5 == 0)
                     || (sample.meta.chapters_count > 20 && sample.meta.chapters_count % 15 == 0);
-                if existing_hash == content_hash || (!is_incremental_milestone && existing_sampled >= 1) {
+                if !needs_upgrade_from_fallback
+                    && (existing_hash == content_hash
+                        || (!is_incremental_milestone && existing_sampled >= 1))
+                {
                     info!(series_id, "Series profile unchanged; skipping AI call ($0)");
                     metrics::counter!("ai_series_profile_skipped_total").increment(1);
+                    self.telemetry.record_series_event(
+                        series_id,
+                        "skipped",
+                        started.elapsed().as_millis() as u64,
+                        &existing_model,
+                        0,
+                        "unchanged_hash",
+                    );
                     return Ok(false);
                 }
             }
         }
 
-        // Download & prepare 768px JPEG tiles (slicing tall vertical strips into <= 3 tiles within the 30-image cap)
+        // Concurrent bounded (6x) image download & 768px tile preparation preserving exact order
         let mut base64_jpegs: Vec<String> = Vec::new();
         if self.gemini.is_configured() {
             let total_urls = sample.sampled_image_urls.len();
-            for (idx, url) in sample.sampled_image_urls.iter().enumerate() {
-                let remaining_budget = MAX_SAMPLED_IMAGES.saturating_sub(base64_jpegs.len());
-                if remaining_budget == 0 {
+            let http = self.http.clone();
+            let allow_extra_slice = total_urls < MAX_SAMPLED_IMAGES;
+            let tasks: Vec<(usize, String, usize)> = sample
+                .sampled_image_urls
+                .iter()
+                .enumerate()
+                .map(|(idx, url)| {
+                    let max_tiles = if idx == 0 {
+                        1
+                    } else if allow_extra_slice && total_urls <= 12 {
+                        3
+                    } else {
+                        2
+                    };
+                    (idx, url.clone(), max_tiles)
+                })
+                .collect();
+
+            let fetched: Vec<Result<Vec<String>>> = stream::iter(tasks)
+                .map(|(_idx, url, max_tiles)| {
+                    let client = http.clone();
+                    async move { download_and_prepare_tiles(&client, &url, max_tiles).await }
+                })
+                .buffered(IMAGE_DOWNLOAD_CONCURRENCY)
+                .collect()
+                .await;
+
+            for item in fetched {
+                if base64_jpegs.len() >= MAX_SAMPLED_IMAGES {
                     break;
                 }
-                // Slot 0 is cover (always 1 tile). For story frames, allow tall vertical strips up to 2-3 slices
-                // so strips are never squashed while strictly staying within MAX_SAMPLED_IMAGES (30 tiles).
-                let remaining_urls = total_urls.saturating_sub(idx);
-                let spare_slots = remaining_budget.saturating_sub(remaining_urls);
-                let max_tiles_for_url = if idx == 0 {
-                    1
-                } else if spare_slots >= 2 {
-                    3.min(remaining_budget)
-                } else {
-                    2.min(remaining_budget)
-                };
-
-                match download_and_prepare_tiles(&self.http, url, max_tiles_for_url).await {
-                    Ok(tiles) => base64_jpegs.extend(tiles),
-                    Err(err) => warn!(series_id, url = %url, error = %err, "Failed sampling image"),
+                match item {
+                    Ok(tiles) => {
+                        let remaining = MAX_SAMPLED_IMAGES.saturating_sub(base64_jpegs.len());
+                        base64_jpegs.extend(tiles.into_iter().take(remaining));
+                    }
+                    Err(err) => warn!(series_id, error = %err, "Failed sampling image"),
                 }
             }
         }
 
         let synopsis = sample.meta.synopsis.as_deref().unwrap_or("");
-        let gemini_analysis = match self
+        // Propagate transient Gemini errors to RabbitMQ retry instead of poisoning SeriesAiProfile with fallback!
+        let gemini_analysis = self
             .gemini
             .analyze_series(
                 &sample.meta.title,
@@ -108,14 +230,7 @@ impl RecommendationProcessor {
                 sample.meta.avg_images_per_chapter,
                 &base64_jpegs,
             )
-            .await
-        {
-            Ok(val) => val,
-            Err(err) => {
-                warn!(series_id, error = %err, "Gemini series analysis failed; using deterministic metadata fallback");
-                None
-            }
-        };
+            .await?;
 
         let (
             visual_format,
@@ -188,7 +303,7 @@ impl RecommendationProcessor {
             series_id,
             content_hash,
             sampled_chapters_count: sample.sampled_chapters_count,
-            visual_format,
+            visual_format: visual_format.clone(),
             estimated_panels_per_image,
             avg_images_per_chapter: sample.meta.avg_images_per_chapter,
             total_images_count: sample.meta.total_images_count,
@@ -205,11 +320,20 @@ impl RecommendationProcessor {
             emotional_score,
             spoiler_free_summary,
             embedding,
-            model_version,
+            model_version: model_version.clone(),
         };
 
         db::upsert_series_ai_profile(&self.pool, &profile).await?;
+        self.invalidate_catalog_cache().await;
         metrics::counter!("ai_series_profile_updated_total").increment(1);
+        self.telemetry.record_series_event(
+            series_id,
+            "ok",
+            started.elapsed().as_millis() as u64,
+            &model_version,
+            base64_jpegs.len(),
+            format!("{} ({:.1} panel/img)", visual_format, estimated_panels_per_image),
+        );
         info!(
             series_id,
             model = %profile.model_version,
@@ -223,17 +347,41 @@ impl RecommendationProcessor {
     pub async fn process_user_recommendations(
         &self,
         user_id: i32,
-        _force_llm: bool,
+        force_llm: bool,
     ) -> Result<()> {
-        let catalog = db::fetch_profiled_catalog(&self.pool).await?;
+        let started = Instant::now();
+        self.telemetry.inc_user_in_flight();
+        let res = self
+            .process_user_recommendations_inner(user_id, force_llm, started)
+            .await;
+        self.telemetry.dec_user_in_flight();
+        if let Err(err) = &res {
+            self.telemetry.record_user_event(
+                user_id,
+                "error",
+                started.elapsed().as_millis() as u64,
+                self.gemini.model_name(),
+                err.to_string(),
+            );
+        }
+        res
+    }
+
+    async fn process_user_recommendations_inner(
+        &self,
+        user_id: i32,
+        force_llm: bool,
+        started: Instant,
+    ) -> Result<()> {
+        let (catalog, co_readership) = self.get_cached_catalog_and_co_read().await?;
         if catalog.is_empty() {
             warn!(user_id, "No profiled series in catalog yet; skipping recommendation compute");
             return Ok(());
         }
 
-        let (bundle, co_readership) = tokio::try_join!(
+        let (bundle, existing_snapshot) = tokio::try_join!(
             db::fetch_user_signals(&self.pool, user_id),
-            db::fetch_co_readership_matrix(&self.pool)
+            db::fetch_existing_user_snapshot(&self.pool, user_id)
         )?;
         let math_res = score_and_select_candidates(&bundle, &catalog, &co_readership);
 
@@ -253,8 +401,42 @@ impl RecommendationProcessor {
         let mut discovery_tip = math_res.fallback_tip;
         let mut model_used = "math-fallback".to_string();
         let mut status = "FALLBACK".to_string();
+        let mut reused_existing_copy = false;
 
-        if !items.is_empty() {
+        // Honor force_llm: if !force_llm and existing READY snapshot has the exact same 6 series IDs,
+        // reuse its Gemini Turkish copy for $0 while still updating scores, Taste DNA axes, and TTL.
+        if !force_llm {
+            if let Some(prev) = existing_snapshot.as_ref() {
+                let prev_ids: Vec<i32> = prev.items.iter().map(|i| i.series_id).collect();
+                let next_ids: Vec<i32> = items.iter().map(|i| i.series_id).collect();
+                if prev.status == "READY"
+                    && prev.model_used != "math-fallback"
+                    && !next_ids.is_empty()
+                    && prev_ids == next_ids
+                {
+                    let prev_reason_by_id: HashMap<i32, &str> = prev
+                        .items
+                        .iter()
+                        .map(|i| (i.series_id, i.reason_text.as_str()))
+                        .collect();
+                    for item in &mut items {
+                        if let Some(r) = prev_reason_by_id.get(&item.series_id) {
+                            if !r.trim().is_empty() {
+                                item.reason_text = (*r).to_string();
+                            }
+                        }
+                    }
+                    reader_archetype = prev.reader_archetype.clone();
+                    personal_feedback_text = prev.personal_feedback_text.clone();
+                    discovery_tip = prev.discovery_tip.clone();
+                    model_used = prev.model_used.clone();
+                    status = "READY".to_string();
+                    reused_existing_copy = true;
+                }
+            }
+        }
+
+        if !reused_existing_copy && !items.is_empty() {
             match self
                 .gemini
                 .generate_personal_feedback(
@@ -320,13 +502,13 @@ impl RecommendationProcessor {
         .await?;
 
         let cache_payload = UserSnapshotCachePayload {
-            status,
-            reader_archetype,
+            status: status.clone(),
+            reader_archetype: reader_archetype.clone(),
             personal_feedback_text,
             discovery_tip,
             taste_dna_axes: math_res.taste_dna_axes,
             items,
-            model_used,
+            model_used: model_used.clone(),
             generated_at: now.to_rfc3339(),
             expires_at: expires_at.to_rfc3339(),
         };
@@ -338,7 +520,25 @@ impl RecommendationProcessor {
         }
 
         metrics::counter!("ai_user_recommendations_computed_total").increment(1);
-        info!(user_id, model = %cache_payload.model_used, items = cache_payload.items.len(), "UserRecommendationSnapshot updated");
+        self.telemetry.record_user_event(
+            user_id,
+            if reused_existing_copy { "reused" } else { "ok" },
+            started.elapsed().as_millis() as u64,
+            &model_used,
+            format!(
+                "{} · {} öneri{}",
+                reader_archetype,
+                cache_payload.items.len(),
+                if reused_existing_copy { " ($0 reuse)" } else { "" }
+            ),
+        );
+        info!(
+            user_id,
+            model = %cache_payload.model_used,
+            items = cache_payload.items.len(),
+            reused_existing_copy,
+            "UserRecommendationSnapshot updated"
+        );
         Ok(())
     }
 
@@ -378,7 +578,6 @@ pub fn compute_series_content_hash(
     hasher.update(b"|");
     hasher.update(sampled_urls.join(",").as_bytes());
     hasher.update(b"|");
-    // Re-profile cadence buckets: <=5 every chapter, 6..=20 every 5 chapters, >20 every 15 chapters
     let bucket = if chapters_count <= 5 {
         chapters_count
     } else if chapters_count <= 20 {

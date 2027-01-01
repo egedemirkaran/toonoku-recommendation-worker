@@ -4,14 +4,15 @@ use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::warn;
 
 const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 pub const EMBEDDING_DIM: usize = 768;
 pub const MAX_GEMINI_IMAGES: usize = 30;
+const RETRY_BACKOFF_MS: [u64; 2] = [1500, 3500];
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -168,6 +169,75 @@ impl GeminiClient {
         &self.model
     }
 
+    async fn post_json_with_retry(
+        &self,
+        url: &str,
+        api_key: &SecretString,
+        body: &Value,
+        timeout: Duration,
+        op_name: &str,
+    ) -> Result<reqwest::Response> {
+        let mut attempt = 0usize;
+        loop {
+            let started = Instant::now();
+            // Send API key via official x-goog-api-key header so secret never appears in URLs or error logs
+            let send_res = self
+                .http
+                .post(url)
+                .header("x-goog-api-key", api_key.expose_secret())
+                .timeout(timeout)
+                .json(body)
+                .send()
+                .await;
+
+            match send_res {
+                Ok(resp) => {
+                    let status = resp.status();
+                    metrics::histogram!("ai_gemini_latency_ms")
+                        .record(started.elapsed().as_millis() as f64);
+                    if status.is_success() {
+                        return Ok(resp);
+                    }
+                    let retryable = matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504);
+                    let err_text = resp.text().await.unwrap_or_default();
+                    if retryable && attempt < RETRY_BACKOFF_MS.len() {
+                        let delay_ms = RETRY_BACKOFF_MS[attempt];
+                        attempt += 1;
+                        warn!(
+                            op = op_name,
+                            status = %status,
+                            retry_in_ms = delay_ms,
+                            "Transient Gemini HTTP error; retrying"
+                        );
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    metrics::counter!("ai_gemini_errors_total").increment(1);
+                    return Err(anyhow!(
+                        "Gemini {op_name} HTTP {status}: {}",
+                        err_text.chars().take(300).collect::<String>()
+                    ));
+                }
+                Err(err) => {
+                    if attempt < RETRY_BACKOFF_MS.len() {
+                        let delay_ms = RETRY_BACKOFF_MS[attempt];
+                        attempt += 1;
+                        warn!(
+                            op = op_name,
+                            error = %err,
+                            retry_in_ms = delay_ms,
+                            "Transient Gemini transport error; retrying"
+                        );
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    metrics::counter!("ai_gemini_errors_total").increment(1);
+                    return Err(anyhow!("Gemini {op_name} request failed: {err}"));
+                }
+            }
+        }
+    }
+
     pub async fn analyze_series(
         &self,
         title: &str,
@@ -213,13 +283,7 @@ impl GeminiClient {
             }));
         }
 
-        let url = format!(
-            "{}/{}:generateContent?key={}",
-            GEMINI_API_BASE,
-            self.model,
-            key.expose_secret()
-        );
-
+        let url = format!("{}/{}:generateContent", GEMINI_API_BASE, self.model);
         let body = json!({
             "contents": [{ "role": "user", "parts": parts }],
             "generationConfig": {
@@ -230,22 +294,8 @@ impl GeminiClient {
         });
 
         let resp = self
-            .http
-            .post(&url)
-            .timeout(Duration::from_secs(60))
-            .json(&body)
-            .send()
-            .await
-            .context("Gemini series analysis request failed")?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err_text = resp.text().await.unwrap_or_default();
-            return Err(anyhow!(
-                "Gemini analyze_series HTTP {status}: {}",
-                err_text.chars().take(300).collect::<String>()
-            ));
-        }
+            .post_json_with_retry(&url, key, &body, Duration::from_secs(60), "analyze_series")
+            .await?;
 
         let parsed: GenerateContentResponse = resp
             .json()
@@ -278,13 +328,7 @@ impl GeminiClient {
             return Ok(None);
         }
 
-        let url = format!(
-            "{}/{}:embedContent?key={}",
-            GEMINI_API_BASE,
-            self.embedding_model,
-            key.expose_secret()
-        );
-
+        let url = format!("{}/{}:embedContent", GEMINI_API_BASE, self.embedding_model);
         let body = json!({
             "content": {
                 "parts": [{ "text": text }]
@@ -293,22 +337,8 @@ impl GeminiClient {
         });
 
         let resp = self
-            .http
-            .post(&url)
-            .timeout(Duration::from_secs(20))
-            .json(&body)
-            .send()
-            .await
-            .context("Gemini embedContent request failed")?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err_text = resp.text().await.unwrap_or_default();
-            return Err(anyhow!(
-                "Gemini embedContent HTTP {status}: {}",
-                err_text.chars().take(300).collect::<String>()
-            ));
-        }
+            .post_json_with_retry(&url, key, &body, Duration::from_secs(20), "embed_text")
+            .await?;
 
         let approx_tokens = (text.len() / 4).max(1) as u64;
         self.budget.record_embedding_usage(approx_tokens).await;
@@ -389,13 +419,7 @@ impl GeminiClient {
             {{\"readerArchetype\":\"...\",\"personalFeedbackText\":\"...\",\"discoveryTip\":\"...\",\"reasons\":[{{\"seriesId\":1,\"reasonText\":\"...\"}}]}}"
         );
 
-        let url = format!(
-            "{}/{}:generateContent?key={}",
-            GEMINI_API_BASE,
-            self.model,
-            key.expose_secret()
-        );
-
+        let url = format!("{}/{}:generateContent", GEMINI_API_BASE, self.model);
         let body = json!({
             "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
             "generationConfig": {
@@ -406,22 +430,14 @@ impl GeminiClient {
         });
 
         let resp = self
-            .http
-            .post(&url)
-            .timeout(Duration::from_secs(30))
-            .json(&body)
-            .send()
-            .await
-            .context("Gemini personal feedback request failed")?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err_text = resp.text().await.unwrap_or_default();
-            return Err(anyhow!(
-                "Gemini personal_feedback HTTP {status}: {}",
-                err_text.chars().take(300).collect::<String>()
-            ));
-        }
+            .post_json_with_retry(
+                &url,
+                key,
+                &body,
+                Duration::from_secs(30),
+                "personal_feedback",
+            )
+            .await?;
 
         let parsed: GenerateContentResponse = resp
             .json()

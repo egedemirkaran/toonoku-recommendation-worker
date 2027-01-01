@@ -2,6 +2,8 @@ use chrono::Utc;
 use redis::aio::ConnectionManager;
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use tokio::sync::Mutex;
 use tracing::warn;
 
 const BUDGET_KEY_PREFIX: &str = "ai:budget:";
@@ -22,6 +24,7 @@ pub struct DailyBudgetState {
 pub struct BudgetTracker {
     redis: ConnectionManager,
     daily_cap_usd: f64,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl BudgetTracker {
@@ -29,6 +32,7 @@ impl BudgetTracker {
         Self {
             redis,
             daily_cap_usd,
+            write_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -67,6 +71,8 @@ impl BudgetTracker {
     }
 
     async fn record_spend(&self, add_usd: f64, add_tokens: u64) {
+        // Serialize read-modify-write across concurrent worker tasks so spend updates are never lost
+        let _guard = self.write_lock.lock().await;
         let mut conn = self.redis.clone();
         let key = Self::today_key();
         let current = conn
