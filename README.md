@@ -1,40 +1,39 @@
 # Toonoku Discovery Engine (Rust)
 
-Cargo workspace powering Toonoku's AI Series Profiling, 7-layer Personalized Recommendations (`crates/recsys-engine`), and 7-layer Dynamic Trending (`crates/trend-engine`).
+Toonoku'nun **AI Seri Profilleme**, **7 Katmanlı Kişiselleştirilmiş Öneri (`crates/recsys-engine`)** ve **7 Katmanlı Dinamik Trend (`crates/trend-engine`)** motorlarını barındıran Rust Cargo Workspace'i.
 
-## Workspace Crates
+## Dokümantasyon
 
-- `crates/recsys-engine` — Pure-Rust 7-layer personalized recommendation engine (Multi-Interest K-Means, Bipartite Personalized PageRank, Turkish stem TF-IDF, Empirical Bayes quality, Contextual LinUCB bandit, Dynamic Shannon-Entropy MMR)
-- `crates/trend-engine` — Pure-Rust 7-layer dynamic trend engine (Anti-Bot format-fair attention, Diurnal Poisson-Gamma Burst Z-Score, Hawkes event-driven decay, Empirical Bayes stickiness & Wilson lower bound, Online LinUCB, Peak Saturation & Hysteresis)
-- `crates/worker` (`toonoku-discovery-engine`) — Async RabbitMQ consumer, 15-minute periodic trend scheduler, and Axum HTTP compute/metrics/debug server (`:7010`)
+- **[AGENTS.md](./AGENTS.md)** — Mimari kurallar, teknik tuzaklar ve zorunlu dokümantasyon/changelog kuralları
+- **[CHANGELOG.md](./CHANGELOG.md)** — Tarihli detaylı sürüm ve değişiklik geçmişi
+- **[AI Öneri Algoritması](./docs/ai-recommendation-algorithm.md)** — 30 görsel @ `768px` seri profilleme + 7 katmanlı `recsys-engine` (K-Means, PageRank, Türkçe TF-IDF, Empirical Bayes, 6D LinUCB, Dinamik MMR)
+- **[Dinamik Trend Algoritması](./docs/trend-algorithm.md)** — 7 katmanlı `trend-engine` (Anti-Bot format-adil EAU, Poisson-Gamma Burst Z-Score, Hawkes Decay, Wilson LB, 4D LinUCB, Zirve Yorgunluğu + prod backup kıyaslaması)
+- **[Mimari ve Operasyon Rehberi](./docs/architecture-and-operations.md)** — Ortam değişkenleri, HTTP API, RabbitMQ/Redis haritası, GHCR & Dokploy dağıtımı
 
-## Commands
+## Workspace Yapısı
+
+- `crates/recsys-engine` — Saf Rust 7 katmanlı kişiselleştirilmiş öneri kütüphanesi (`0 I/O`, `0 BLAS`)
+- `crates/trend-engine` — Saf Rust 7 katmanlı dinamik trend kütüphanesi (`0 I/O`, `0 BLAS`)
+- `crates/worker` (`toonoku-discovery-engine`) — Async RabbitMQ tüketicisi, 15 dakikalık periyodik trend zamanlayıcısı ve Axum HTTP sunucusu (`:7010`)
+
+## Hızlı Komutlar
 
 ```bash
-# Run RabbitMQ consumers + 15m trend scheduler + Axum HTTP server (:7010)
+# Tüm workspace birim testlerini çalıştır
+cargo test --workspace --locked
+
+# RabbitMQ tüketicileri + 15dk trend zamanlayıcısı + Axum HTTP sunucusu (:7010)
 cargo run --bin toonoku-discovery-engine -- serve
 
-# Backfill SeriesAiProfile for verified series missing a profile
+# Eksik profilli serileri AI ile profille
 cargo run --bin toonoku-discovery-engine -- backfill-series
 
-# Force re-profile all verified series
+# Tüm doğrulanmış serileri zorla yeniden profille
 cargo run --bin toonoku-discovery-engine -- backfill-series --force
 
-# Recompute personalized recommendations for a single user
+# Tek bir kullanıcı için anlık öneri hesapla ($0)
 cargo run --bin toonoku-discovery-engine -- recompute-user --user-id 1
 
-# Immediately compute and persist dynamic Trending rankings
+# Dinamik trend sıralamasını hemen hesapla ve kaydet ($0)
 cargo run --bin toonoku-discovery-engine -- recompute-trends
 ```
-
-## Endpoints
-
-- `GET /health/live` — liveness probe
-- `GET /health/ready` — verifies PostgreSQL, Redis, and RabbitMQ readiness
-- `GET /health/details` — live runtime counters, recent jobs ring buffer, and bandit states
-- `POST /compute/user/{user_id}` — instant synchronous recommendation compute (~15ms, $0)
-- `GET /debug/simulate/{user_id}` — read-only 7-layer user score & cluster simulator
-- `GET /debug/bandit` — current LinUCB bandit states
-- `GET /trends/explain` — live read-only 7-layer trend breakdown
-- `POST /trends/recompute` — immediate trend calculation & Postgres/Redis persistence
-- `GET /metrics` — Prometheus metrics
