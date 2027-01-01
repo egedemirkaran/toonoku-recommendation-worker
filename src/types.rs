@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,10 +94,14 @@ pub struct SeriesMetadata {
     pub title: String,
     pub synopsis: Option<String>,
     pub genres: Vec<String>,
+    pub status: String,
     pub author_id: i32,
+    pub effective_creator_ids: Vec<i32>,
     pub cover_url: Option<String>,
     pub banner_url: Option<String>,
     pub chapters_count: i64,
+    pub total_images_count: i32,
+    pub avg_images_per_chapter: f64,
     pub latest_chapter_at: Option<DateTime<Utc>>,
 }
 
@@ -105,6 +110,10 @@ pub struct SeriesAiProfileData {
     pub series_id: i32,
     pub content_hash: String,
     pub sampled_chapters_count: i32,
+    pub visual_format: String,
+    pub estimated_panels_per_image: f64,
+    pub avg_images_per_chapter: f64,
+    pub total_images_count: i32,
     pub tropes: Vec<String>,
     pub moods: Vec<String>,
     pub art_style: String,
@@ -125,8 +134,9 @@ pub struct SeriesAiProfileData {
 pub struct CatalogSeriesEntry {
     pub meta: SeriesMetadata,
     pub profile: SeriesAiProfileData,
-    pub ch1_to_ch2_retention: f64,
+    pub retention_rate: f64,
     pub bookmark_ratio: f64,
+    pub like_ratio: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -135,6 +145,15 @@ pub struct UserSignal {
     pub weight: f64,
     pub age_days: f64,
     pub is_negative: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct UserSeriesReadSummary {
+    pub series_id: i32,
+    pub completed_chapters: i32,
+    pub total_dwell_seconds: i32,
+    pub early_bounce_chapters: i32,
+    pub latest_age_days: f64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -149,8 +168,11 @@ pub struct UserPreferencesRow {
 pub struct UserSignalBundle {
     pub user_id: i32,
     pub signals: Vec<UserSignal>,
+    pub read_summaries: Vec<UserSeriesReadSummary>,
     pub read_series_ids: Vec<i32>,
     pub dismissed_series_ids: Vec<i32>,
-    pub followed_creator_ids: Vec<i32>,
     pub preferences: Option<UserPreferencesRow>,
 }
+
+/// Precomputed item-to-item reader co-occurrence cosine similarities: seriesId -> [(otherSeriesId, sim)]
+pub type CoReadershipMap = HashMap<i32, Vec<(i32, f64)>>;

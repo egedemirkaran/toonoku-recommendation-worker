@@ -1,6 +1,6 @@
-use crate::db;
-use crate::gemini::{deterministic_fallback_embedding, GeminiClient};
-use crate::image_prep::download_and_downscale_base64;
+use crate::db::{self, MAX_SAMPLED_IMAGES};
+use crate::gemini::{deterministic_fallback_embedding, normalize_visual_format, GeminiClient};
+use crate::image_prep::download_and_prepare_tiles;
 use crate::math::{genre_to_turkish, score_and_select_candidates};
 use crate::types::{CatalogSeriesEntry, SeriesAiProfileData, UserSnapshotCachePayload};
 use anyhow::Result;
@@ -57,10 +57,11 @@ impl RecommendationProcessor {
             if let Some((existing_hash, existing_sampled)) =
                 db::fetch_existing_profile_hash(&self.pool, series_id).await?
             {
-                let should_skip_incremental = sample.meta.chapters_count > 3
-                    && sample.meta.chapters_count % 10 != 0
-                    && existing_sampled >= 3;
-                if existing_hash == content_hash || should_skip_incremental {
+                // Re-profile on every chapter for first 5 chapters; every 5 chapters for 6..=20; every 15 after 20
+                let is_incremental_milestone = sample.meta.chapters_count <= 5
+                    || (sample.meta.chapters_count <= 20 && sample.meta.chapters_count % 5 == 0)
+                    || (sample.meta.chapters_count > 20 && sample.meta.chapters_count % 15 == 0);
+                if existing_hash == content_hash || (!is_incremental_milestone && existing_sampled >= 1) {
                     info!(series_id, "Series profile unchanged; skipping AI call ($0)");
                     metrics::counter!("ai_series_profile_skipped_total").increment(1);
                     return Ok(false);
@@ -68,12 +69,29 @@ impl RecommendationProcessor {
             }
         }
 
-        // Download & downscale sampled cover + chapter frames only if Gemini API key is configured
-        let mut base64_jpegs = Vec::new();
+        // Download & prepare 768px JPEG tiles (slicing tall vertical strips into <= 3 tiles within the 30-image cap)
+        let mut base64_jpegs: Vec<String> = Vec::new();
         if self.gemini.is_configured() {
-            for url in &sample.sampled_image_urls {
-                match download_and_downscale_base64(&self.http, url).await {
-                    Ok(b64) => base64_jpegs.push(b64),
+            let total_urls = sample.sampled_image_urls.len();
+            for (idx, url) in sample.sampled_image_urls.iter().enumerate() {
+                let remaining_budget = MAX_SAMPLED_IMAGES.saturating_sub(base64_jpegs.len());
+                if remaining_budget == 0 {
+                    break;
+                }
+                // Slot 0 is cover (always 1 tile). For story frames, allow tall vertical strips up to 2-3 slices
+                // so strips are never squashed while strictly staying within MAX_SAMPLED_IMAGES (30 tiles).
+                let remaining_urls = total_urls.saturating_sub(idx);
+                let spare_slots = remaining_budget.saturating_sub(remaining_urls);
+                let max_tiles_for_url = if idx == 0 {
+                    1
+                } else if spare_slots >= 2 {
+                    3.min(remaining_budget)
+                } else {
+                    2.min(remaining_budget)
+                };
+
+                match download_and_prepare_tiles(&self.http, url, max_tiles_for_url).await {
+                    Ok(tiles) => base64_jpegs.extend(tiles),
                     Err(err) => warn!(series_id, url = %url, error = %err, "Failed sampling image"),
                 }
             }
@@ -87,6 +105,7 @@ impl RecommendationProcessor {
                 synopsis,
                 &sample.meta.genres,
                 &sample.chapter_titles,
+                sample.meta.avg_images_per_chapter,
                 &base64_jpegs,
             )
             .await
@@ -99,6 +118,8 @@ impl RecommendationProcessor {
         };
 
         let (
+            visual_format,
+            estimated_panels_per_image,
             tropes,
             moods,
             art_style,
@@ -113,7 +134,14 @@ impl RecommendationProcessor {
             spoiler_free_summary,
             model_version,
         ) = if let Some(a) = gemini_analysis {
+            let panels = if a.estimated_panels_per_image.is_finite() {
+                a.estimated_panels_per_image.clamp(1.0, 12.0)
+            } else {
+                2.5
+            };
             (
+                normalize_visual_format(&a.visual_format),
+                panels,
                 a.tropes,
                 a.moods,
                 a.art_style,
@@ -160,6 +188,10 @@ impl RecommendationProcessor {
             series_id,
             content_hash,
             sampled_chapters_count: sample.sampled_chapters_count,
+            visual_format,
+            estimated_panels_per_image,
+            avg_images_per_chapter: sample.meta.avg_images_per_chapter,
+            total_images_count: sample.meta.total_images_count,
             tropes,
             moods,
             art_style,
@@ -178,7 +210,13 @@ impl RecommendationProcessor {
 
         db::upsert_series_ai_profile(&self.pool, &profile).await?;
         metrics::counter!("ai_series_profile_updated_total").increment(1);
-        info!(series_id, model = %profile.model_version, "SeriesAiProfile upserted");
+        info!(
+            series_id,
+            model = %profile.model_version,
+            format = %profile.visual_format,
+            tiles = base64_jpegs.len(),
+            "SeriesAiProfile upserted"
+        );
         Ok(true)
     }
 
@@ -193,8 +231,11 @@ impl RecommendationProcessor {
             return Ok(());
         }
 
-        let bundle = db::fetch_user_signals(&self.pool, user_id).await?;
-        let math_res = score_and_select_candidates(&bundle, &catalog);
+        let (bundle, co_readership) = tokio::try_join!(
+            db::fetch_user_signals(&self.pool, user_id),
+            db::fetch_co_readership_matrix(&self.pool)
+        )?;
+        let math_res = score_and_select_candidates(&bundle, &catalog, &co_readership);
 
         let catalog_lookup: HashMap<i32, &CatalogSeriesEntry> =
             catalog.iter().map(|c| (c.meta.id, c)).collect();
@@ -337,11 +378,13 @@ pub fn compute_series_content_hash(
     hasher.update(b"|");
     hasher.update(sampled_urls.join(",").as_bytes());
     hasher.update(b"|");
-    // Bucket chapter count into first 3 chapters or every 10 chapters thereafter
-    let bucket = if chapters_count <= 3 {
+    // Re-profile cadence buckets: <=5 every chapter, 6..=20 every 5 chapters, >20 every 15 chapters
+    let bucket = if chapters_count <= 5 {
         chapters_count
+    } else if chapters_count <= 20 {
+        5 + ((chapters_count - 5) / 5) * 5
     } else {
-        3 + (chapters_count / 10) * 10
+        20 + ((chapters_count - 20) / 15) * 15
     };
     hasher.update(bucket.to_string().as_bytes());
     hex::encode(hasher.finalize())
@@ -351,6 +394,8 @@ fn build_fallback_series_profile(
     genres: &[String],
     synopsis: &str,
 ) -> (
+    String,
+    f64,
     Vec<String>,
     Vec<String>,
     String,
@@ -431,6 +476,8 @@ fn build_fallback_series_profile(
         .collect::<String>();
 
     (
+        "MIXED".to_string(),
+        2.5,
         tropes,
         moods,
         "Modern Webtoon".to_string(),
@@ -441,7 +488,7 @@ fn build_fallback_series_profile(
         },
         "Gelişen Kahraman".to_string(),
         if has("HORROR") || has("THRILLER") {
-            "Genç Yetişkin".to_string()
+            "Genç (+13)".to_string()
         } else {
             "Genel".to_string()
         },

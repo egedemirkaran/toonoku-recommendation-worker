@@ -1,6 +1,6 @@
 use crate::types::{
-    CatalogSeriesEntry, StoredRecommendationItem, TasteDnaAxes, UserPreferencesRow,
-    UserSignalBundle,
+    CatalogSeriesEntry, CoReadershipMap, StoredRecommendationItem, TasteDnaAxes,
+    UserPreferencesRow, UserSignalBundle,
 };
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
@@ -18,14 +18,52 @@ pub struct MathRecommendationResult {
     pub fallback_tip: String,
 }
 
+/// Gentle time decay tuned for Turkish indie webtoon reading cadence (60..180 days -> 1.0..0.60)
 pub fn compute_time_decay(age_days: f64) -> f64 {
-    if age_days <= 30.0 {
+    if age_days <= 60.0 {
         1.0
-    } else if age_days >= 90.0 {
-        0.45
+    } else if age_days >= 180.0 {
+        0.60
     } else {
-        let t = (age_days - 30.0) / 60.0;
-        1.0 - t * 0.55
+        let t = (age_days - 60.0) / 120.0;
+        1.0 - t * 0.40
+    }
+}
+
+/// Logarithmic per-series reading weight normalized by estimated panels read (capped at 3.2)
+/// Prevents 60 1-page chapters from outweighing 4 long 20-page chapters by 15x.
+pub fn compute_normalized_series_read_weight(
+    completed_chapters: i32,
+    avg_images_per_chapter: f64,
+    estimated_panels_per_image: f64,
+) -> f64 {
+    if completed_chapters <= 0 {
+        return 0.0;
+    }
+    let eff_images = avg_images_per_chapter.max(1.0);
+    let eff_panels = estimated_panels_per_image.max(1.0);
+    let estimated_panels_read = (completed_chapters as f64) * eff_images * eff_panels;
+    (1.0 + 0.75 * (1.0 + estimated_panels_read / 15.0).ln()).clamp(1.0, 3.2)
+}
+
+/// Content maturity multiplier based on total estimated panels across the series.
+/// All series stay in the candidate pool; very short/new mini series receive a gentle lower factor.
+pub fn compute_maturity_factor(entry: &CatalogSeriesEntry) -> f64 {
+    let total_panels = if entry.profile.total_images_count > 0 {
+        (entry.profile.total_images_count as f64)
+            * entry.profile.estimated_panels_per_image.max(1.0)
+    } else {
+        (entry.meta.chapters_count.max(1) as f64) * 4.0
+    };
+
+    if total_panels >= 30.0 {
+        1.0
+    } else if total_panels >= 10.0 {
+        0.85
+    } else if total_panels >= 5.0 {
+        0.70
+    } else {
+        0.55
     }
 }
 
@@ -67,6 +105,7 @@ pub fn genre_to_turkish(genre: &str) -> &'static str {
 pub fn score_and_select_candidates(
     bundle: &UserSignalBundle,
     catalog: &[CatalogSeriesEntry],
+    co_readership: &CoReadershipMap,
 ) -> MathRecommendationResult {
     let catalog_by_id: HashMap<i32, &CatalogSeriesEntry> =
         catalog.iter().map(|c| (c.meta.id, c)).collect();
@@ -87,17 +126,37 @@ pub fn score_and_select_candidates(
     let mut genre_weights: HashMap<String, f64> = HashMap::new();
     let mut trope_weights: HashMap<String, f64> = HashMap::new();
     let mut art_weights: HashMap<String, f64> = HashMap::new();
-    let mut preferred_creators: HashSet<i32> =
-        bundle.followed_creator_ids.iter().copied().collect();
+    let mut preferred_creators: HashSet<i32> = HashSet::new();
+    let mut positive_series_weights: HashMap<i32, f64> = HashMap::new();
 
-    for signal in &bundle.signals {
-        let Some(entry) = catalog_by_id.get(&signal.series_id) else {
+    // Helper closure-style accumulation over explicit signals + normalized read summaries
+    let mut combined_signals: Vec<(i32, f64, f64, bool)> = Vec::new();
+    for s in &bundle.signals {
+        combined_signals.push((s.series_id, s.weight, s.age_days, s.is_negative));
+    }
+    for rs in &bundle.read_summaries {
+        if let Some(entry) = catalog_by_id.get(&rs.series_id) {
+            if rs.completed_chapters > 0 {
+                let norm_w = compute_normalized_series_read_weight(
+                    rs.completed_chapters,
+                    entry.profile.avg_images_per_chapter,
+                    entry.profile.estimated_panels_per_image,
+                );
+                combined_signals.push((rs.series_id, norm_w, rs.latest_age_days, false));
+            } else if rs.early_bounce_chapters > 0 {
+                combined_signals.push((rs.series_id, 1.2, rs.latest_age_days, true));
+            }
+        }
+    }
+
+    for (series_id, weight, age_days, is_negative) in combined_signals {
+        let Some(entry) = catalog_by_id.get(&series_id) else {
             continue;
         };
-        let decay = compute_time_decay(signal.age_days.max(0.0));
-        let eff = signal.weight.abs() * decay;
+        let decay = compute_time_decay(age_days.max(0.0));
+        let eff = weight.abs() * decay;
 
-        if signal.is_negative {
+        if is_negative {
             if dim > 0 && entry.profile.embedding.len() == dim {
                 for (i, val) in entry.profile.embedding.iter().enumerate() {
                     neg_vec[i] += val * eff;
@@ -105,6 +164,8 @@ pub fn score_and_select_candidates(
                 neg_weight_sum += eff;
             }
         } else {
+            *positive_series_weights.entry(series_id).or_insert(0.0) += eff;
+
             if dim > 0 && entry.profile.embedding.len() == dim {
                 for (i, val) in entry.profile.embedding.iter().enumerate() {
                     pos_vec[i] += val * eff;
@@ -130,8 +191,10 @@ pub fn score_and_select_candidates(
                     .entry(entry.profile.art_style.to_lowercase())
                     .or_insert(0.0) += eff;
             }
-            if signal.weight >= 1.5 {
-                preferred_creators.insert(entry.meta.author_id);
+            if weight >= 1.5 {
+                for &cid in &entry.meta.effective_creator_ids {
+                    preferred_creators.insert(cid);
+                }
             }
         }
     }
@@ -164,6 +227,23 @@ pub fn score_and_select_candidates(
             user_vec[i] = p - ROCCHIO_NEGATIVE_WEIGHT * n;
         }
     }
+
+    // Precompute weighted co-readership scores per candidate series from user's positively interacted series
+    let mut co_read_scores: HashMap<i32, f64> = HashMap::new();
+    let total_pos_series_w: f64 = positive_series_weights.values().sum();
+    if total_pos_series_w > 0.0 {
+        for (&src_sid, &src_w) in &positive_series_weights {
+            if let Some(neighbors) = co_readership.get(&src_sid) {
+                for &(neighbor_sid, sim) in neighbors {
+                    *co_read_scores.entry(neighbor_sid).or_insert(0.0) += (src_w / total_pos_series_w) * sim;
+                }
+            }
+        }
+    }
+    let max_co_read = co_read_scores
+        .values()
+        .copied()
+        .fold(0.0_f64, f64::max);
 
     let taste_dna_axes = if axis_weight_sum > 0.0 {
         TasteDnaAxes {
@@ -205,7 +285,10 @@ pub fn score_and_select_candidates(
 
     let mut scored: Vec<ScoredCandidate<'_>> = Vec::new();
     for entry in catalog {
-        if entry.meta.chapters_count <= 0 || excluded_ids.contains(&entry.meta.id) {
+        if entry.meta.chapters_count <= 0
+            || entry.meta.status.eq_ignore_ascii_case("CANCELLED")
+            || excluded_ids.contains(&entry.meta.id)
+        {
             continue;
         }
         if entry
@@ -217,7 +300,7 @@ pub fn score_and_select_candidates(
             continue;
         }
 
-        // 1. VecSim (50%)
+        // 1. VecSim (45%)
         let vec_sim = if dim > 0 && pos_weight_sum > 0.0 && entry.profile.embedding.len() == dim {
             ((cosine_similarity(&user_vec, &entry.profile.embedding) + 1.0) / 2.0).clamp(0.0, 1.0)
         } else {
@@ -256,37 +339,58 @@ pub fn score_and_select_candidates(
         };
         let axis_trope_match = (0.65 * axis_sim + 0.25 * trope_sim + art_bonus).clamp(0.0, 1.0);
 
-        // 3. CreatorAffinity (10%)
-        let creator_affinity = if preferred_creators.contains(&entry.meta.author_id) {
+        // 3. CoReadership (10%) - normalized item-to-item collaborative boost
+        let co_readership_score = if max_co_read > 1e-6 {
+            (co_read_scores.get(&entry.meta.id).copied().unwrap_or(0.0) / max_co_read).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        // 4. QualityPrior (10%) - format-fair retention + bookmark + like ratio, scaled by panel maturity
+        let raw_quality = (0.50 * entry.retention_rate.clamp(0.0, 1.0)
+            + 0.35 * entry.bookmark_ratio.clamp(0.0, 1.0)
+            + 0.15 * entry.like_ratio.clamp(0.0, 1.0))
+            .clamp(0.1, 1.0);
+        let quality_prior = (raw_quality * compute_maturity_factor(entry)).clamp(0.08, 1.0);
+
+        // 5. Real Creator Affinity (5%) - uses effective collaborators, never publisher account
+        let creator_affinity = if entry
+            .meta
+            .effective_creator_ids
+            .iter()
+            .any(|cid| preferred_creators.contains(cid))
+        {
             1.0
         } else {
             0.0
         };
 
-        // 4. QualityPrior (10%)
-        let quality_prior =
-            (0.65 * entry.ch1_to_ch2_retention.clamp(0.0, 1.0) + 0.35 * entry.bookmark_ratio.clamp(0.0, 1.0))
-                .clamp(0.1, 1.0);
-
-        // 5. Freshness (5%)
-        let freshness = match entry.meta.latest_chapter_at {
-            Some(dt) => {
-                let days = (now - dt).num_days().max(0) as f64;
-                if days <= 14.0 {
-                    1.0
-                } else if days <= 45.0 {
-                    0.5
-                } else {
-                    0.15
+        // 6. Freshness (5%) - COMPLETED series stay high (0.80); indie ONGOING cadence relaxed to 30/90d
+        let freshness = if entry.meta.status.eq_ignore_ascii_case("COMPLETED") {
+            0.80
+        } else if entry.meta.status.eq_ignore_ascii_case("HIATUS") {
+            0.25
+        } else {
+            match entry.meta.latest_chapter_at {
+                Some(dt) => {
+                    let days = (now - dt).num_days().max(0) as f64;
+                    if days <= 30.0 {
+                        1.0
+                    } else if days <= 90.0 {
+                        0.65
+                    } else {
+                        0.30
+                    }
                 }
+                None => 0.15,
             }
-            None => 0.1,
         };
 
-        let total_score = 0.50 * vec_sim
+        let total_score = 0.45 * vec_sim
             + 0.25 * axis_trope_match
-            + 0.10 * creator_affinity
+            + 0.10 * co_readership_score
             + 0.10 * quality_prior
+            + 0.05 * creator_affinity
             + 0.05 * freshness;
 
         if matched_tags.is_empty() {
@@ -317,20 +421,27 @@ pub fn score_and_select_candidates(
 
     scored.sort_by(|a, b| b.total_score.total_cmp(&a.total_score));
 
-    // Pick 5 primary matches enforcing max 2 per creator
+    // Pick 5 primary matches enforcing max 2 per REAL creator (empty effective_creator_ids = platform-only, uncapped)
     let mut selected: Vec<StoredRecommendationItem> = Vec::with_capacity(RECOMMENDATION_COUNT);
     let mut selected_ids: HashSet<i32> = HashSet::new();
     let mut creator_counts: HashMap<i32, usize> = HashMap::new();
+
+    let can_pick_creator = |creators: &[i32], counts: &HashMap<i32, usize>| -> bool {
+        creators
+            .iter()
+            .all(|cid| counts.get(cid).copied().unwrap_or(0) < MAX_PER_CREATOR)
+    };
 
     for cand in &scored {
         if selected.len() >= RECOMMENDATION_COUNT - 1 {
             break;
         }
-        let c_count = creator_counts.get(&cand.entry.meta.author_id).copied().unwrap_or(0);
-        if c_count >= MAX_PER_CREATOR {
+        if !can_pick_creator(&cand.entry.meta.effective_creator_ids, &creator_counts) {
             continue;
         }
-        *creator_counts.entry(cand.entry.meta.author_id).or_insert(0) += 1;
+        for &cid in &cand.entry.meta.effective_creator_ids {
+            *creator_counts.entry(cid).or_insert(0) += 1;
+        }
         selected_ids.insert(cand.entry.meta.id);
 
         let match_pct = (cand.total_score * 100.0).round().clamp(55.0, 98.0) as i32;
@@ -352,11 +463,7 @@ pub fn score_and_select_candidates(
         .filter(|c| {
             !selected_ids.contains(&c.entry.meta.id)
                 && c.outside_top_genre
-                && creator_counts
-                    .get(&c.entry.meta.author_id)
-                    .copied()
-                    .unwrap_or(0)
-                    < MAX_PER_CREATOR
+                && can_pick_creator(&c.entry.meta.effective_creator_ids, &creator_counts)
         })
         .max_by(|a, b| {
             let wa = 0.65 * a.axis_match + 0.35 * a.total_score;
@@ -366,11 +473,7 @@ pub fn score_and_select_candidates(
         .or_else(|| {
             scored.iter().find(|c| {
                 !selected_ids.contains(&c.entry.meta.id)
-                    && creator_counts
-                        .get(&c.entry.meta.author_id)
-                        .copied()
-                        .unwrap_or(0)
-                        < MAX_PER_CREATOR
+                    && can_pick_creator(&c.entry.meta.effective_creator_ids, &creator_counts)
             })
         });
 
@@ -456,6 +559,11 @@ fn build_deterministic_reason(
             "Alıştığın türlerin dışında ama {} tonuyla okuma ritmine şaşırtıcı derecede uyan bir keşif.",
             tags_str
         )
+    } else if entry.meta.status.eq_ignore_ascii_case("COMPLETED") {
+        format!(
+            "{} odaklı zevkinle %{} uyum yakalayan, tek solukta bitirebileceğin tamamlanmış yerli seri.",
+            tags_str, match_pct
+        )
     } else {
         format!(
             "{} odaklı okuma zevkinle %{} uyum yakalayan, {} temposunda güçlü bir yerli seri.",
@@ -510,7 +618,16 @@ mod tests {
     use super::*;
     use crate::types::{SeriesAiProfileData, SeriesMetadata, UserSignal};
 
-    fn make_entry(id: i32, author_id: i32, genre: &str, emb: Vec<f64>, darkness: i32) -> CatalogSeriesEntry {
+    fn make_entry(
+        id: i32,
+        effective_creators: Vec<i32>,
+        genre: &str,
+        status: &str,
+        emb: Vec<f64>,
+        darkness: i32,
+        total_images: i32,
+        panels_per_img: f64,
+    ) -> CatalogSeriesEntry {
         CatalogSeriesEntry {
             meta: SeriesMetadata {
                 id,
@@ -518,16 +635,24 @@ mod tests {
                 title: format!("Series {id}"),
                 synopsis: Some("Test".into()),
                 genres: vec![genre.into()],
-                author_id,
+                status: status.into(),
+                author_id: 2,
+                effective_creator_ids: effective_creators,
                 cover_url: None,
                 banner_url: None,
                 chapters_count: 5,
+                total_images_count: total_images,
+                avg_images_per_chapter: (total_images as f64) / 5.0,
                 latest_chapter_at: Some(Utc::now()),
             },
             profile: SeriesAiProfileData {
                 series_id: id,
                 content_hash: "abc".into(),
-                sampled_chapters_count: 3,
+                sampled_chapters_count: 5,
+                visual_format: "PAGE_BY_PAGE_COMIC".into(),
+                estimated_panels_per_image: panels_per_img,
+                avg_images_per_chapter: (total_images as f64) / 5.0,
+                total_images_count: total_images,
                 tropes: vec!["Gizem".into()],
                 moods: vec!["Karanlık".into()],
                 art_style: "Anime".into(),
@@ -543,22 +668,24 @@ mod tests {
                 embedding: emb,
                 model_version: "test".into(),
             },
-            ch1_to_ch2_retention: 0.6,
+            retention_rate: 0.6,
             bookmark_ratio: 0.2,
+            like_ratio: 0.15,
         }
     }
 
     #[test]
-    fn selects_five_primary_plus_wildcard_and_respects_creator_cap() {
+    fn selects_five_primary_plus_wildcard_and_respects_real_creator_cap() {
         let catalog = vec![
-            make_entry(1, 10, "ACTION", vec![1.0, 0.0, 0.0], 80), // read
-            make_entry(2, 20, "ACTION", vec![0.98, 0.1, 0.0], 80),
-            make_entry(3, 20, "ACTION", vec![0.95, 0.1, 0.0], 78),
-            make_entry(4, 20, "ACTION", vec![0.94, 0.1, 0.0], 77), // 3rd from author 20 -> must be capped
-            make_entry(5, 30, "ACTION", vec![0.90, 0.2, 0.0], 75),
-            make_entry(6, 40, "ACTION", vec![0.85, 0.2, 0.0], 75),
-            make_entry(7, 50, "ACTION", vec![0.80, 0.2, 0.0], 72),
-            make_entry(8, 60, "ROMANCE", vec![0.50, 0.8, 0.0], 79), // wildcard outside ACTION
+            make_entry(1, vec![10], "ACTION", "ONGOING", vec![1.0, 0.0, 0.0], 80, 50, 2.0), // read
+            make_entry(2, vec![20], "ACTION", "ONGOING", vec![0.98, 0.1, 0.0], 80, 50, 2.0),
+            make_entry(3, vec![20], "ACTION", "ONGOING", vec![0.95, 0.1, 0.0], 78, 50, 2.0),
+            make_entry(4, vec![20], "ACTION", "ONGOING", vec![0.94, 0.1, 0.0], 77, 50, 2.0), // 3rd from real creator 20 -> capped
+            make_entry(5, vec![30], "ACTION", "COMPLETED", vec![0.90, 0.2, 0.0], 75, 50, 2.0),
+            make_entry(6, vec![40], "ACTION", "ONGOING", vec![0.85, 0.2, 0.0], 75, 50, 2.0),
+            make_entry(7, vec![50], "ACTION", "ONGOING", vec![0.80, 0.2, 0.0], 72, 50, 2.0),
+            make_entry(8, vec![60], "ROMANCE", "ONGOING", vec![0.50, 0.8, 0.0], 79, 50, 2.0), // wildcard
+            make_entry(9, vec![70], "ACTION", "CANCELLED", vec![0.99, 0.0, 0.0], 80, 50, 2.0), // cancelled -> excluded
         ];
 
         let bundle = UserSignalBundle {
@@ -569,25 +696,40 @@ mod tests {
                 age_days: 5.0,
                 is_negative: false,
             }],
+            read_summaries: vec![],
             read_series_ids: vec![1],
             dismissed_series_ids: vec![],
-            followed_creator_ids: vec![],
             preferences: None,
         };
 
-        let result = score_and_select_candidates(&bundle, &catalog);
+        let result = score_and_select_candidates(&bundle, &catalog, &CoReadershipMap::new());
         assert_eq!(result.items.len(), 6);
         assert!(!result.items.iter().any(|i| i.series_id == 1));
-        assert!(!result.items.iter().any(|i| i.series_id == 4)); // author 20 capped at 2
+        assert!(!result.items.iter().any(|i| i.series_id == 4));
+        assert!(!result.items.iter().any(|i| i.series_id == 9)); // cancelled excluded
         assert!(result.items.last().unwrap().is_wildcard);
         assert_eq!(result.items.last().unwrap().series_id, 8);
     }
 
     #[test]
+    fn normalized_read_weight_balances_page_by_page_vs_long_webtoon() {
+        // Sunspell: 40 chapters x 1.46 img/ch x 4.5 panels/img (~262 panels)
+        let sunspell_w = compute_normalized_series_read_weight(40, 1.46, 4.5);
+        // ONLAR: 4 chapters x 16.3 img/ch x 3.0 panels/img (~195 panels)
+        let onlar_w = compute_normalized_series_read_weight(4, 16.3, 3.0);
+        // Single-panel mini: 6 chapters x 1.0 img/ch x 1.0 panel/img (6 panels)
+        let mini_w = compute_normalized_series_read_weight(6, 1.0, 1.0);
+
+        assert!((sunspell_w - onlar_w).abs() < 0.35);
+        assert!(mini_w < onlar_w);
+        assert!(sunspell_w <= 3.2);
+    }
+
+    #[test]
     fn time_decay_bounds_work() {
         assert_eq!(compute_time_decay(10.0), 1.0);
-        assert_eq!(compute_time_decay(30.0), 1.0);
-        assert_eq!(compute_time_decay(90.0), 0.45);
-        assert_eq!(compute_time_decay(180.0), 0.45);
+        assert_eq!(compute_time_decay(60.0), 1.0);
+        assert_eq!(compute_time_decay(180.0), 0.60);
+        assert_eq!(compute_time_decay(300.0), 0.60);
     }
 }

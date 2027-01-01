@@ -11,10 +11,15 @@ use tracing::warn;
 
 const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 pub const EMBEDDING_DIM: usize = 768;
+pub const MAX_GEMINI_IMAGES: usize = 30;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GeminiSeriesAnalysis {
+    #[serde(default = "default_visual_format")]
+    pub visual_format: String,
+    #[serde(default = "default_panels_per_image")]
+    pub estimated_panels_per_image: f64,
     #[serde(default)]
     pub tropes: Vec<String>,
     #[serde(default)]
@@ -41,6 +46,12 @@ pub struct GeminiSeriesAnalysis {
     pub spoiler_free_summary: String,
 }
 
+fn default_visual_format() -> String {
+    "MIXED".to_string()
+}
+fn default_panels_per_image() -> f64 {
+    2.5
+}
 fn default_art_style() -> String {
     "Modern Webtoon".to_string()
 }
@@ -51,10 +62,19 @@ fn default_protagonist() -> String {
     "Gelişen Kahraman".to_string()
 }
 fn default_maturity() -> String {
-    "Genç".to_string()
+    "Genel".to_string()
 }
 fn default_axis() -> i32 {
     50
+}
+
+pub fn normalize_visual_format(raw: &str) -> String {
+    match raw.trim().to_uppercase().as_str() {
+        "PAGE_BY_PAGE_COMIC" => "PAGE_BY_PAGE_COMIC".to_string(),
+        "VERTICAL_WEBTOON" => "VERTICAL_WEBTOON".to_string(),
+        "SINGLE_PANEL_MINI" => "SINGLE_PANEL_MINI".to_string(),
+        _ => "MIXED".to_string(),
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -154,6 +174,7 @@ impl GeminiClient {
         synopsis: &str,
         genres: &[String],
         chapter_titles: &[String],
+        avg_images_per_chapter: f64,
         base64_jpegs: &[String],
     ) -> Result<Option<GeminiSeriesAnalysis>> {
         let Some(key) = &self.api_key else {
@@ -165,13 +186,25 @@ impl GeminiClient {
         }
 
         let prompt = format!(
-            "Sen Toonoku Türkçe webtoon ve manga platformunun baş editörüsün. Aşağıdaki seri bilgileri ve örnek panelleri analiz edip YALNIZCA geçerli bir JSON nesnesi döndür.\n\nSeri: {title}\nTürler: {}\nÖzet: {synopsis}\nBölüm Başlıkları: {}\n\nİstenen JSON şeması (tüm metinler Türkçe):\n{{\n  \"tropes\": [\"3-6 kısa Türkçe hikaye teması/trope\"],\n  \"moods\": [\"2-4 kısa Türkçe atmosfer etiketi\"],\n  \"artStyle\": \"kısa çizim tarzı tanımı\",\n  \"pacing\": \"Yavaş | Dengeli | Hızlı\",\n  \"protagonistType\": \"ana karakter arketipi\",\n  \"maturityLevel\": \"Genel | Genç | Yetişkin\",\n  \"darknessScore\": 0-100,\n  \"humorScore\": 0-100,\n  \"romanceScore\": 0-100,\n  \"actionScore\": 0-100,\n  \"emotionalScore\": 0-100,\n  \"spoilerFreeSummary\": \"2-3 cümlelik spoiler vermeyen, SEO ve öneri uyumlu Türkçe tanıtım özeti\"\n}}",
+            "Sen Toonoku Türkçe webtoon ve manga platformunun baş editörüsün. Aşağıdaki seri bilgileri ve örnek sayfa/panelleri (en fazla 30 görsel) dikkatle analiz edip YALNIZCA geçerli bir JSON nesnesi döndür.\n\n\
+            Seri: {title}\n\
+            Türler: {}\n\
+            Bölüm Başı Ortalama Görsel Sayısı: {:.1}\n\
+            Özet: {synopsis}\n\
+            Bölüm Başlıkları: {}\n\n\
+            Önemli değerlendirme kuralları:\n\
+            - Görsellerde +18 / +13 / Vahşet / Korku gibi içerik uyarısı görüyorsan maturityLevel alanını buna göre belirle.\n\
+            - visualFormat: Tek bir görselde 3-6 panelli tam çizgi roman/manga sayfası varsa 'PAGE_BY_PAGE_COMIC', dikey kaydırmalı webtoon akışıysa 'VERTICAL_WEBTOON', her görsel gerçekten tek bir kare/eskiz/mini karikatürse 'SINGLE_PANEL_MINI', karma ise 'MIXED' seç.\n\
+            - estimatedPanelsPerImage: Bir hikaye görselinde ortalama kaç panel/kare olduğunu 1.0 ile 10.0 arasında gerçekçi tahmin et (ör. 5 panelli çizgi roman sayfası için 4.5, tek kare için 1.0).\n\n\
+            İstenen JSON şeması (metin alanları Türkçe):\n\
+            {{\n  \"visualFormat\": \"PAGE_BY_PAGE_COMIC | VERTICAL_WEBTOON | SINGLE_PANEL_MINI | MIXED\",\n  \"estimatedPanelsPerImage\": 3.0,\n  \"tropes\": [\"3-6 kısa Türkçe hikaye teması/trope\"],\n  \"moods\": [\"2-4 kısa Türkçe atmosfer etiketi\"],\n  \"artStyle\": \"kısa çizim tarzı tanımı\",\n  \"pacing\": \"Yavaş | Dengeli | Hızlı\",\n  \"protagonistType\": \"ana karakter arketipi\",\n  \"maturityLevel\": \"Genel | Genç (+13) | Yetişkin (+18)\",\n  \"darknessScore\": 0-100,\n  \"humorScore\": 0-100,\n  \"romanceScore\": 0-100,\n  \"actionScore\": 0-100,\n  \"emotionalScore\": 0-100,\n  \"spoilerFreeSummary\": \"2-3 cümlelik spoiler vermeyen, SEO ve öneri uyumlu Türkçe tanıtım özeti\"\n}}",
             genres.join(", "),
+            avg_images_per_chapter,
             chapter_titles.join(" | ")
         );
 
         let mut parts = vec![json!({ "text": prompt })];
-        for b64 in base64_jpegs.iter().take(12) {
+        for b64 in base64_jpegs.iter().take(MAX_GEMINI_IMAGES) {
             parts.push(json!({
                 "inlineData": {
                     "mimeType": "image/jpeg",
@@ -192,14 +225,14 @@ impl GeminiClient {
             "generationConfig": {
                 "responseMimeType": "application/json",
                 "temperature": 0.2,
-                "maxOutputTokens": 700
+                "maxOutputTokens": 850
             }
         });
 
         let resp = self
             .http
             .post(&url)
-            .timeout(Duration::from_secs(45))
+            .timeout(Duration::from_secs(60))
             .json(&body)
             .send()
             .await
@@ -308,6 +341,9 @@ impl GeminiClient {
         struct CandidateBrief<'a> {
             series_id: i32,
             title: &'a str,
+            status: &'a str,
+            visual_format: &'a str,
+            chapters_count: i64,
             is_wildcard: bool,
             match_pct: i32,
             tropes: &'a [String],
@@ -322,6 +358,9 @@ impl GeminiClient {
                 Some(CandidateBrief {
                     series_id: item.series_id,
                     title: &entry.meta.title,
+                    status: &entry.meta.status,
+                    visual_format: &entry.profile.visual_format,
+                    chapters_count: entry.meta.chapters_count,
                     is_wildcard: item.is_wildcard,
                     match_pct: item.match_pct,
                     tropes: &entry.profile.tropes,
@@ -344,7 +383,7 @@ impl GeminiClient {
             - readerArchetype: 2-3 kelimelik akılda kalıcı Türkçe okur arketipi (ör. 'Karanlık Stratejist', 'Epik Dünya Gezgini')\n\
             - personalFeedbackText: 2-3 cümlelik sıcak, kişiselleştirilmiş Türkçe okuma analizi\n\
             - discoveryTip: 1 cümlelik kısa keşif önerisi\n\
-            - reasons: her seriesId için 1-2 cümlelik (maks 160 karakter) kişiselleştirilmiş Türkçe neden cümlesi (isWildcard=true olan için 'konfor alanı dışı sürpriz' vurgusu yap)\n\n\
+            - reasons: her seriesId için 1-2 cümlelik (maks 160 karakter) kişiselleştirilmiş Türkçe neden cümlesi (isWildcard=true olan için 'konfor alanı dışı sürpriz' vurgusu yap; status='COMPLETED' ise tek oturuşta bitirilebilir olduğuna değinebilirsin)\n\n\
             Girdi JSON:\n{context_json}\n\n\
             Çıktı JSON şeması:\n\
             {{\"readerArchetype\":\"...\",\"personalFeedbackText\":\"...\",\"discoveryTip\":\"...\",\"reasons\":[{{\"seriesId\":1,\"reasonText\":\"...\"}}]}}"
