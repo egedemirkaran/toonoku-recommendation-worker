@@ -55,7 +55,11 @@ flowchart LR
    - Anonim `View` kayıtlarında `2a03:2880:%`, `66.249.%`, `2001:4860:4801:%`, `157.55.%`, `40.77.%` önekleri dışlanır.
    - Yalnızca `verified = true, unlisted = false, deletedAt IS NULL, chapters > 0, status != CANCELLED` seriler puanlanır.
 2. **Format-Adil Panel Çarpanı:**
-   $$F_{\text{format}} = \text{clamp}\left(\left(\frac{\text{avg\_images} \times \text{estimated\_panels\_per\_image}}{18.0}\right)^{0.35},\ 0.35,\ 1.65\right)$$
+
+   $$
+   F_{\text{format}} = \text{clamp}\left(\left(\frac{\text{avgImages} \times \text{panelsPerImage}}{18.0}\right)^{0.35}, 0.35, 1.65\right)
+   $$
+
    Tek-kare mini bölüm `~0.38×`, referans 18 panellik bölüm `1.0×`, yoğun 60 panellik webtoon bölümü `~1.55×` katsayı alır.
 3. **Temel Etkileşim Ağırlıkları (EAU):**
    - `ReadCompleted`: `1.45 × F_format × dwellBonus` · `ReadPartial`: `0.70 × F_format × scrollRatio` · `ReadView`: `0.85 × F_format`
@@ -67,19 +71,28 @@ flowchart LR
 ### Katman 2 — Diurnal Normalize Poisson-Gamma Patlama Z-Skoru (`burst.rs`)
 - Günün saati farkı (gece 04:00 vs akşam 21:00) platform toplam 6s/14g oranı (`platform_ratio ∈ [0.5, 2.0]`) ile düzeltilir.
 - 3 ufuklu EMA hızı ($6\text{s}, 36\text{s}, 14\text{g}$) karşılaştırılır:
-  $$Z_{\text{burst}}(s) = \frac{\text{observed\_daily} - \text{expected\_daily}}{\sqrt{\text{expected\_daily} + 0.12 \cdot \text{expected\_daily}^2 + \kappa}}$$
+
+  $$
+  Z_{\text{burst}}(s) = \frac{\text{observedDaily} - \text{expectedDaily}}{\sqrt{\text{expectedDaily} + 0.12 \cdot \text{expectedDaily}^2 + \kappa}}
+  $$
 - Katalog medyanından gelen prior $\kappa \ge 1.5$ küçük örneklem gürültüsünü (1→3 okur) bastırır.
 - **Tek Aktör Kısıtı:** `unique_actors_24h <= 1` ise pozitif `burst_z` **`0.0`**'a sabitlenir (`2` aktörde `0.45×`).
 - **Tekil Okur Büyümesi:** $\text{actorGrowth} = \ln\left(\frac{U_{7d} + 3}{U_{\text{prev7d}} + 3}\right) + 0.35 \cdot \ln(1 + U_{24h})$.
 
 ### Katman 3 — Hawkes Olay Bazlı Sönümleme (`attention.rs`)
 - Her tekil etkileşim kendi yaşıyla üstel olarak söner:
-  $$H(s, t) = \sum_{e \in \mathcal{E}_s} \text{EAU}(e) \cdot 2^{-\frac{t - t_e}{18\text{ saat}}}$$
+
+  $$
+  H(s, t) = \sum_{e \in \mathcal{E}_s} \text{EAU}(e) \cdot 2^{-\frac{t - t_e}{18\text{ saat}}}
+  $$
 - Eski tamamlanmış seriler bugün viral olursa `0 saat` yaşlı etkileşimlerle anında zirveye çıkabilir; kimsenin okumadığı boş duyuru bölümleri sıfır avantaj alır.
 
 ### Katman 4 — Clickbait Kalkanı & Wilson Güven Alt Sınırı (`quality.rs`)
 - **Empirical Bayes Retention** (`Ch1 → Ch2/Ch5`), **Early Bounce Freni** (`1 - earlyBounceRate`), **7g Yer İmi Dönüşümü** ve **Wilson %95 Beğeni Alt Sınırı** birleştirilir:
-  $$\text{stickiness} = 0.40 \cdot \text{retention} + 0.25 \cdot (1 - \text{bounce}) + 0.20 \cdot \text{bmConv} + 0.15 \cdot \text{wilsonLikeLB}$$
+
+  $$
+  \text{stickiness} = 0.40 \cdot \text{retention} + 0.25 \cdot (1 - \text{bounce}) + 0.20 \cdot \text{bmConv} + 0.15 \cdot \text{wilsonLikeLB}
+  $$
 - **Moderasyon:** Yalnızca **`APPROVED`** raporlar yumuşak ceza uygular (`0.75^n`, taban `0.15`); `PENDING` ve `REJECTED` raporlar sıfır etki yapar.
 
 ### Katman 5 — Robust Z-Score (Median + MAD) & 4D Online LinUCB (`bandit.rs`)

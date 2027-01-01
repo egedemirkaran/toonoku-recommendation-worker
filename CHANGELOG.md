@@ -32,7 +32,9 @@ Biçim [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) standardına ve 
   - `AGENTS.md`, `CHANGELOG.md`, `docs/ai-recommendation-algorithm.md`, `docs/trend-algorithm.md` ve `docs/architecture-and-operations.md` eklendi.
 
 ### Düzeltilenler (Fixed)
-- **GitHub Mermaid Diyagram Sözdizimi (`2027-01-01 21:10`):** `docs/trend-algorithm.md` ve `docs/ai-recommendation-algorithm.md` içindeki Mermaid kenar etiketlerindeki tırnaksız parantez ve HTML `<br/>` etiketleri GitHub Mermaid parser'ına tam uyumlu tırnaklı sözdizimine çevrildi.
+- **GitHub Mermaid & MathJax/LaTeX Sözdizimi (`2027-01-01 21:12`):**
+  - `docs/trend-algorithm.md` ve `docs/ai-recommendation-algorithm.md` içindeki Mermaid kenar etiketlerindeki tırnaksız parantez ve HTML `<br/>` etiketleri GitHub Mermaid parser'ına tam uyumlu tırnaklı sözdizimine çevrildi.
+  - GitHub Markdown ön-işlemesinin `\_` kaçışlarını yutarak MathJax'ta `'_' allowed only in math mode` hatası üretmesini önlemek için tüm `\text{...}` bloklarındaki alt çizgili tanımlayıcılar camelCase'e çevrildi ve blok formüller çok satırlı `$$` biçimine alındı.
 
 ---
 

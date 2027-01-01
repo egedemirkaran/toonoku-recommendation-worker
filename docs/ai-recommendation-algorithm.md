@@ -87,12 +87,16 @@ Worker 60 saniyede bir profilli kataloğu, Bipartite grafı ve LinUCB bandit mod
 
 ### Katman 1 — Adaptif Çift Ufuklu Unutma + 3s Oturum Niyeti (`decay.rs`)
 - **Panel-Adil Okuma Ağırlığı:**
-  $$\text{base} = \text{clamp}\left(1.0 + 0.75 \cdot \ln\left(1 + \frac{\text{completed} \times \text{avg\_images} \times \text{panels\_per\_image}}{15}\right),\ 1.0,\ 3.0\right)$$
+
+  $$
+  \text{base} = \text{clamp}\left(1.0 + 0.75 \cdot \ln\left(1 + \frac{\text{completed} \times \text{avgImages} \times \text{panelsPerImage}}{15}\right), 1.0, 3.0\right)
+  $$
+
   - Kısmi okuma (`>= %30` scroll & `>= 20 sn`): `+0.60`.
   - Dwell kalitesi: `< 2.5 sn/bölüm` → `0.82×`; `>= 20 sn/bölüm` → `1.12×`.
   - 2 saat içinde `>= 3` bölüm bitirme (binge): `+0.45`.
-- **Kişisel Yarı Ömür:** $T_{1/2}(u) = \text{clamp}(1.6 \times \text{median\_age\_days},\ 35,\ 180)$.
-- **Hibrit Zaman × Sıra Unutması:** $\text{decay} = \text{clamp}(0.65 \cdot 0.5^{\text{age\_days}/T_{1/2}} + 0.35 \cdot 0.94^{\min(\text{rank}, 30)},\ 0.45,\ 1.0)$.
+- **Kişisel Yarı Ömür:** $T_{1/2}(u) = \text{clamp}(1.6 \times \text{medianAgeDays}, 35, 180)$.
+- **Hibrit Zaman × Sıra Unutması:** $\text{decay} = \text{clamp}(0.65 \cdot 0.5^{\text{ageDays}/T_{1/2}} + 0.35 \cdot 0.94^{\min(\text{rank}, 30)}, 0.45, 1.0)$.
 - **3 Saatlik Oturum Niyeti:** Son 3 saatteki okumalar `1.5 saat` yarı ömürlü kısa vadeli niyet vektörü üretir.
 
 ### Katman 2 — Çoklu İlgi Kümeleme: Spherical K-Means (`clustering.rs`)
@@ -111,7 +115,10 @@ Worker 60 saniyede bir profilli kataloğu, Bipartite grafı ve LinUCB bandit mod
 
 ### Katman 5 — Empirical Bayes Kalite, Panel Olgunluğu & Z-Score `%Uyum` (`bayes.rs`)
 - Retention (`Ch1 → Ch2`, tek-görsel serilerde `Ch1 → Ch5`), Bookmark oranı ve Beğeni oranı dinamik katalog ortalamasına büzüştürülür:
-  $$\hat{p} = \frac{k + m \cdot \mu_{\text{katalog}}}{n + m}$$
+
+  $$
+  \hat{p} = \frac{k + m \cdot \mu_{\text{katalog}}}{n + m}
+  $$
 - Kataloğun 75. yüzdelik toplam panel sayısına göre sürekli olgunluk eğrisi uygulanır (yeni seriler havuzdan atılmaz).
 - Aday havuzu içi **Z-Score kalibrasyonu** ile `matchPct` sezgisel `%72 – %97` bandına haritalanır.
 
@@ -124,7 +131,10 @@ Worker 60 saniyede bir profilli kataloğu, Bipartite grafı ve LinUCB bandit mod
 
 ### Katman 7 — Shannon Entropisi Dinamik MMR + 6. Slot Wildcard (`mmr.rs`)
 - Tür dağılımı Shannon Entropisi $H \in [0, 1]$ üzerinden dinamik çeşitlilik parametresi:
-  $$\lambda_u = \text{clamp}(0.86 - 0.20 \cdot H,\ 0.65,\ 0.88)$$
+
+  $$
+  \lambda_u = \text{clamp}(0.86 - 0.20 \cdot H, 0.65, 0.88)
+  $$
 - İlk 5 slot açgözlü MMR + çoklu küme temsili + aynı gerçek yaratıcıdan en fazla 2 seri kuralıyla seçilir.
 - 6. slot (`Wildcard / Sürpriz Keşif`), kullanıcının baskın 2 türünün dışından en yüksek 5D ton uyumlu seriyi seçer.
 
