@@ -365,7 +365,38 @@ pub async fn fetch_existing_profile_hash(
     }))
 }
 
+/// UTF-8 character-safe truncation so Gemini prose never violates PostgreSQL VARCHAR(N) limits
+pub fn truncate_chars(value: &str, max_chars: usize) -> String {
+    let trimmed = value.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    trimmed.chars().take(max_chars).collect()
+}
+
 pub async fn upsert_series_ai_profile(pool: &PgPool, profile: &SeriesAiProfileData) -> Result<()> {
+    let content_hash = truncate_chars(&profile.content_hash, 64);
+    let visual_format = truncate_chars(&profile.visual_format, 48);
+    let art_style = truncate_chars(&profile.art_style, 120);
+    let pacing = truncate_chars(&profile.pacing, 64);
+    let protagonist_type = truncate_chars(&profile.protagonist_type, 120);
+    let maturity_level = truncate_chars(&profile.maturity_level, 64);
+    let model_version = truncate_chars(&profile.model_version, 80);
+    let tropes: Vec<String> = profile
+        .tropes
+        .iter()
+        .map(|s| truncate_chars(s, 80))
+        .filter(|s| !s.is_empty())
+        .take(8)
+        .collect();
+    let moods: Vec<String> = profile
+        .moods
+        .iter()
+        .map(|s| truncate_chars(s, 80))
+        .filter(|s| !s.is_empty())
+        .take(6)
+        .collect();
+
     sqlx::query(
         r#"
         INSERT INTO "SeriesAiProfile" (
@@ -419,18 +450,18 @@ pub async fn upsert_series_ai_profile(pool: &PgPool, profile: &SeriesAiProfileDa
         "#,
     )
     .bind(profile.series_id)
-    .bind(&profile.content_hash)
+    .bind(&content_hash)
     .bind(profile.sampled_chapters_count)
-    .bind(&profile.visual_format)
+    .bind(&visual_format)
     .bind(profile.estimated_panels_per_image)
     .bind(profile.avg_images_per_chapter)
     .bind(profile.total_images_count)
-    .bind(&profile.tropes)
-    .bind(&profile.moods)
-    .bind(&profile.art_style)
-    .bind(&profile.pacing)
-    .bind(&profile.protagonist_type)
-    .bind(&profile.maturity_level)
+    .bind(&tropes)
+    .bind(&moods)
+    .bind(&art_style)
+    .bind(&pacing)
+    .bind(&protagonist_type)
+    .bind(&maturity_level)
     .bind(profile.darkness_score)
     .bind(profile.humor_score)
     .bind(profile.romance_score)
@@ -438,7 +469,7 @@ pub async fn upsert_series_ai_profile(pool: &PgPool, profile: &SeriesAiProfileDa
     .bind(profile.emotional_score)
     .bind(&profile.spoiler_free_summary)
     .bind(&profile.embedding)
-    .bind(&profile.model_version)
+    .bind(&model_version)
     .execute(pool)
     .await
     .context("Failed upserting SeriesAiProfile")?;
@@ -1041,6 +1072,9 @@ pub async fn upsert_user_snapshot(
     generated_at: DateTime<Utc>,
     expires_at: DateTime<Utc>,
 ) -> Result<()> {
+    let safe_archetype = truncate_chars(reader_archetype, 120);
+    let safe_tip = truncate_chars(discovery_tip, 500);
+    let safe_model = truncate_chars(model_used, 80);
     let axes_json = serde_json::to_value(taste_dna_axes)?;
     let items_json = serde_json::to_value(items)?;
 
@@ -1078,12 +1112,12 @@ pub async fn upsert_user_snapshot(
     )
     .bind(user_id)
     .bind(status)
-    .bind(reader_archetype)
+    .bind(&safe_archetype)
     .bind(personal_feedback_text)
-    .bind(discovery_tip)
+    .bind(&safe_tip)
     .bind(axes_json)
     .bind(items_json)
-    .bind(model_used)
+    .bind(&safe_model)
     .bind(generated_at.naive_utc())
     .bind(expires_at.naive_utc())
     .execute(pool)
@@ -1168,5 +1202,13 @@ mod tests {
         assert!(resolve_effective_creators(2, &owner_roles, &[]).is_empty());
         let user_roles = vec!["USER".to_string()];
         assert_eq!(resolve_effective_creators(14, &user_roles, &[99]), vec![99, 14]);
+    }
+
+    #[test]
+    fn truncate_chars_handles_multibyte_turkish_safely() {
+        let s = "Çizgi roman tarzında karanlık, gotik ve detaylı gölgelendirme ağırlıklı özgün yerli çizim üslubu";
+        let truncated = truncate_chars(s, 20);
+        assert_eq!(truncated.chars().count(), 20);
+        assert_eq!(truncate_chars("  Kısa  ", 64), "Kısa");
     }
 }

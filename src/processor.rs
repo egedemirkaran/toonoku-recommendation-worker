@@ -112,7 +112,7 @@ impl RecommendationProcessor {
                 started.elapsed().as_millis() as u64,
                 self.gemini.model_name(),
                 0,
-                err.to_string(),
+                format!("{err:#}"),
             );
         }
         res
@@ -361,7 +361,7 @@ impl RecommendationProcessor {
                 "error",
                 started.elapsed().as_millis() as u64,
                 self.gemini.model_name(),
-                err.to_string(),
+                format!("{err:#}"),
             );
         }
         res

@@ -290,7 +290,7 @@ async fn handle_series_delivery(
                     let _ = delivery.ack(BasicAckOptions::default()).await;
                 }
                 Err(err) => {
-                    warn!(series_id = sid, error = %err, "Series profile job failed; routing to series retry/DLQ");
+                    warn!(series_id = sid, error = %format!("{err:#}"), "Series profile job failed; routing to series retry/DLQ");
                     route_retry_or_dlq(
                         ch,
                         &delivery,
@@ -325,7 +325,7 @@ async fn handle_user_delivery(
                     let _ = delivery.ack(BasicAckOptions::default()).await;
                 }
                 Err(err) => {
-                    warn!(user_id = uid, error = %err, "User recommendation job failed; routing to user retry/DLQ");
+                    warn!(user_id = uid, error = %format!("{err:#}"), "User recommendation job failed; routing to user retry/DLQ");
                     route_retry_or_dlq(
                         ch,
                         &delivery,
