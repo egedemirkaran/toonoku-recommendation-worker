@@ -1,0 +1,90 @@
+use chrono::Utc;
+use redis::aio::ConnectionManager;
+use redis::AsyncCommands;
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+
+const BUDGET_KEY_PREFIX: &str = "ai:budget:";
+const BUDGET_TTL_SECONDS: u64 = 48 * 3600;
+
+// Gemini 2.5 Flash-Lite pricing ($/1M tokens)
+const FLASH_LITE_INPUT_PER_M: f64 = 0.10;
+const FLASH_LITE_OUTPUT_PER_M: f64 = 0.40;
+const EMBEDDING_INPUT_PER_M: f64 = 0.02;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DailyBudgetState {
+    pub usd: f64,
+    pub tokens: u64,
+}
+
+#[derive(Clone)]
+pub struct BudgetTracker {
+    redis: ConnectionManager,
+    daily_cap_usd: f64,
+}
+
+impl BudgetTracker {
+    pub fn new(redis: ConnectionManager, daily_cap_usd: f64) -> Self {
+        Self {
+            redis,
+            daily_cap_usd,
+        }
+    }
+
+    fn today_key() -> String {
+        format!("{}{}", BUDGET_KEY_PREFIX, Utc::now().format("%Y-%m-%d"))
+    }
+
+    pub async fn can_spend(&self) -> bool {
+        if self.daily_cap_usd <= 0.0 {
+            return false;
+        }
+        let mut conn = self.redis.clone();
+        let key = Self::today_key();
+        let raw: Option<String> = match conn.get(&key).await {
+            Ok(v) => v,
+            Err(err) => {
+                warn!(error = %err, "Failed reading daily AI budget from Redis; allowing call");
+                return true;
+            }
+        };
+        let state = raw
+            .and_then(|s| serde_json::from_str::<DailyBudgetState>(&s).ok())
+            .unwrap_or_default();
+        state.usd < self.daily_cap_usd
+    }
+
+    pub async fn record_flash_lite_usage(&self, input_tokens: u64, output_tokens: u64) {
+        let usd = (input_tokens as f64 / 1_000_000.0) * FLASH_LITE_INPUT_PER_M
+            + (output_tokens as f64 / 1_000_000.0) * FLASH_LITE_OUTPUT_PER_M;
+        self.record_spend(usd, input_tokens + output_tokens).await;
+    }
+
+    pub async fn record_embedding_usage(&self, input_tokens: u64) {
+        let usd = (input_tokens as f64 / 1_000_000.0) * EMBEDDING_INPUT_PER_M;
+        self.record_spend(usd, input_tokens).await;
+    }
+
+    async fn record_spend(&self, add_usd: f64, add_tokens: u64) {
+        let mut conn = self.redis.clone();
+        let key = Self::today_key();
+        let current = conn
+            .get::<_, Option<String>>(&key)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<DailyBudgetState>(&s).ok())
+            .unwrap_or_default();
+
+        let next = DailyBudgetState {
+            usd: current.usd + add_usd,
+            tokens: current.tokens.saturating_add(add_tokens),
+        };
+
+        if let Ok(serialized) = serde_json::to_string(&next) {
+            let _: Result<(), _> = conn.set_ex(&key, serialized, BUDGET_TTL_SECONDS).await;
+        }
+        metrics::counter!("ai_tokens_total").increment(add_tokens);
+    }
+}
