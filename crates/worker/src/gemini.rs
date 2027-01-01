@@ -180,7 +180,6 @@ impl GeminiClient {
         let mut attempt = 0usize;
         loop {
             let started = Instant::now();
-            // Send API key via official x-goog-api-key header so secret never appears in URLs or error logs
             let send_res = self
                 .http
                 .post(url)
@@ -263,11 +262,12 @@ impl GeminiClient {
             Özet: {synopsis}\n\
             Bölüm Başlıkları: {}\n\n\
             Önemli değerlendirme kuralları:\n\
+            - DİL KURALI: tropes, moods, artStyle, protagonistType ve spoilerFreeSummary alanlarında KESİNLİKLE yalnızca saf Türkçe kullan; 'Amnesia', 'Found Family', 'Slice of Life', 'Dark Fantasy', 'Enemies to Lovers' gibi İngilizce terimler yazma (Türkçe karşılıklarını kullan: 'Hafıza Kaybı', 'Seçilmiş Aile', 'Günlük Yaşam', 'Karanlık Fantezi', 'Düşmandan Aşığa').\n\
             - Görsellerde +18 / +13 / Vahşet / Korku gibi içerik uyarısı görüyorsan maturityLevel alanını buna göre belirle.\n\
             - visualFormat: Tek bir görselde 3-6 panelli tam çizgi roman/manga sayfası varsa 'PAGE_BY_PAGE_COMIC', dikey kaydırmalı webtoon akışıysa 'VERTICAL_WEBTOON', her görsel gerçekten tek bir kare/eskiz/mini karikatürse 'SINGLE_PANEL_MINI', karma ise 'MIXED' seç.\n\
             - estimatedPanelsPerImage: Bir hikaye görselinde ortalama kaç panel/kare olduğunu 1.0 ile 10.0 arasında gerçekçi tahmin et (ör. 5 panelli çizgi roman sayfası için 4.5, tek kare için 1.0).\n\n\
-            İstenen JSON şeması (metin alanları Türkçe):\n\
-            {{\n  \"visualFormat\": \"PAGE_BY_PAGE_COMIC | VERTICAL_WEBTOON | SINGLE_PANEL_MINI | MIXED\",\n  \"estimatedPanelsPerImage\": 3.0,\n  \"tropes\": [\"3-6 kısa Türkçe hikaye teması/trope\"],\n  \"moods\": [\"2-4 kısa Türkçe atmosfer etiketi\"],\n  \"artStyle\": \"kısa çizim tarzı tanımı\",\n  \"pacing\": \"Yavaş | Dengeli | Hızlı\",\n  \"protagonistType\": \"ana karakter arketipi\",\n  \"maturityLevel\": \"Genel | Genç (+13) | Yetişkin (+18)\",\n  \"darknessScore\": 0-100,\n  \"humorScore\": 0-100,\n  \"romanceScore\": 0-100,\n  \"actionScore\": 0-100,\n  \"emotionalScore\": 0-100,\n  \"spoilerFreeSummary\": \"2-3 cümlelik spoiler vermeyen, SEO ve öneri uyumlu Türkçe tanıtım özeti\"\n}}",
+            İstenen JSON şeması (tüm etiketler saf Türkçe ve kısa):\n\
+            {{\n  \"visualFormat\": \"PAGE_BY_PAGE_COMIC | VERTICAL_WEBTOON | SINGLE_PANEL_MINI | MIXED\",\n  \"estimatedPanelsPerImage\": 3.0,\n  \"tropes\": [\"3-6 kısa Türkçe hikaye teması/trope (maks 40 karakter)\"],\n  \"moods\": [\"2-4 kısa Türkçe atmosfer etiketi (maks 30 karakter)\"],\n  \"artStyle\": \"kısa çizim tarzı tanımı (maks 80 karakter)\",\n  \"pacing\": \"Yavaş | Dengeli | Hızlı\",\n  \"protagonistType\": \"ana karakter arketipi (maks 60 karakter)\",\n  \"maturityLevel\": \"Genel | Genç (+13) | Yetişkin (+18)\",\n  \"darknessScore\": 0-100,\n  \"humorScore\": 0-100,\n  \"romanceScore\": 0-100,\n  \"actionScore\": 0-100,\n  \"emotionalScore\": 0-100,\n  \"spoilerFreeSummary\": \"2-3 cümlelik spoiler vermeyen, SEO ve öneri uyumlu Türkçe tanıtım özeti\"\n}}",
             genres.join(", "),
             avg_images_per_chapter,
             chapter_titles.join(" | ")
@@ -463,7 +463,6 @@ impl GeminiClient {
     }
 }
 
-/// Deterministic fallback 768-dim normalized vector from text tokens + genres so math engine works even without GEMINI_API_KEY
 pub fn deterministic_fallback_embedding(text: &str) -> Vec<f64> {
     let mut vec = vec![0.0_f64; EMBEDDING_DIM];
     for token in text

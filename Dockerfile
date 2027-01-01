@@ -5,15 +5,19 @@ RUN apt-get update \
     && apt-get install --yes --no-install-recommends cmake \
     && rm -rf /var/lib/apt/lists/*
 
-# Cache Cargo dependency compilation separately from application source
+# Cache Cargo workspace dependencies separately from application source
 COPY Cargo.toml Cargo.lock* ./
-RUN mkdir -p src \
-    && echo "fn main() {}" > src/main.rs \
-    && cargo build --release \
-    && rm -rf src
+COPY crates/recsys-engine/Cargo.toml crates/recsys-engine/Cargo.toml
+COPY crates/worker/Cargo.toml crates/worker/Cargo.toml
+RUN mkdir -p crates/recsys-engine/src crates/worker/src \
+    && echo "" > crates/recsys-engine/src/lib.rs \
+    && echo "fn main() {}" > crates/worker/src/main.rs \
+    && cargo build --release --bin recommendation-worker \
+    && rm -rf crates/recsys-engine/src crates/worker/src
 
-COPY src ./src
-RUN touch src/main.rs && cargo build --release
+COPY crates ./crates
+RUN touch crates/recsys-engine/src/lib.rs crates/worker/src/main.rs \
+    && cargo build --release --bin recommendation-worker
 
 FROM debian:bookworm-slim AS runtime
 

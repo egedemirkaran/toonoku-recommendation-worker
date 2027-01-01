@@ -17,7 +17,7 @@ env:
 
 jobs:
   test:
-    name: Rust Unit Tests
+    name: Rust Workspace Unit Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -29,8 +29,8 @@ jobs:
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
 
-      - name: Run cargo test
-        run: cargo test --locked
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
 
   build-and-push:
     name: Build & Push GHCR Image

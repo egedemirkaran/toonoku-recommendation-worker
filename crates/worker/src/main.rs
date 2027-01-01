@@ -4,7 +4,6 @@ mod db;
 mod gemini;
 mod http;
 mod image_prep;
-mod math;
 mod processor;
 mod rabbit;
 mod telemetry;
@@ -26,7 +25,7 @@ use tracing_subscriber::EnvFilter;
 #[command(
     name = "recommendation-worker",
     version,
-    about = "Toonoku AI Recommendation & Series Profiling Worker (Rust)"
+    about = "Toonoku AI Recommendation & Series Profiling Worker (Rust + recsys-engine)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -35,7 +34,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run RabbitMQ consumers and HTTP health/metrics server
+    /// Run RabbitMQ consumers and HTTP health/metrics/debug server
     Serve,
     /// Probe local HTTP liveness endpoint for Docker HEALTHCHECK
     Healthcheck,
@@ -59,7 +58,6 @@ async fn main() -> Result<()> {
     let _ = dotenvy::dotenv();
     let cli = Cli::parse();
 
-    // Fast path for Docker HEALTHCHECK: no DB/Redis/RabbitMQ required
     if matches!(cli.command, Command::Healthcheck) {
         let addr = std::env::var("HTTP_ADDR").unwrap_or_else(|_| "0.0.0.0:7010".to_string());
         let port = addr.rsplit(':').next().unwrap_or("7010");
@@ -99,7 +97,7 @@ async fn main() -> Result<()> {
         .context("Failed connecting to Redis")?;
 
     let http_client = reqwest::Client::builder()
-        .user_agent("Toonoku-RecommendationWorker/0.2")
+        .user_agent("Toonoku-RecommendationWorker/0.3")
         .connect_timeout(Duration::from_secs(10))
         .pool_idle_timeout(Duration::from_secs(60))
         .build()?;
@@ -159,6 +157,7 @@ async fn main() -> Result<()> {
                 series_prefetch: cfg.series_prefetch,
                 user_prefetch: cfg.user_prefetch,
                 telemetry: processor.telemetry().clone(),
+                processor: processor.clone(),
                 prometheus,
             };
 

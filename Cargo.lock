@@ -2580,7 +2580,7 @@ dependencies = [
 
 [[package]]
 name = "recommendation-worker"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2594,6 +2594,7 @@ dependencies = [
  "lapin",
  "metrics",
  "metrics-exporter-prometheus",
+ "recsys-engine",
  "redis",
  "reqwest",
  "secrecy",
@@ -2605,6 +2606,14 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "recsys-engine"
+version = "0.3.0"
+dependencies = [
+ "chrono",
+ "serde",
 ]
 
 [[package]]

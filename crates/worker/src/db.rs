@@ -1,18 +1,19 @@
 use crate::types::{
-    CatalogSeriesEntry, CoReadershipMap, SeriesAiProfileData, SeriesMetadata,
-    StoredRecommendationItem, TasteDnaAxes, UserPreferencesRow, UserSeriesReadSummary, UserSignal,
-    UserSignalBundle,
+    BanditModelState, BanditRewardObservation, BipartiteEdge, BipartiteGraph, CatalogSeriesEntry,
+    SeriesAiProfileData, SeriesMetadata, StoredRecommendationItem, TasteDnaAxes,
+    UserPreferencesRow, UserSeriesReadSummary, UserSignal, UserSignalBundle, BANDIT_DIM,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDateTime, Utc};
+use recsys_engine::build_bipartite_graph;
 use sqlx::{PgPool, Row};
 use std::collections::{HashMap, HashSet};
+use tracing::warn;
 
 /// Total image budget sent to Gemini Vision per series (1 cover + up to 29 story frames/tiles)
 pub const MAX_SAMPLED_IMAGES: usize = 30;
 const MAX_STORY_SLOTS: usize = MAX_SAMPLED_IMAGES - 1;
 const OPENING_ZONE_SLOTS: usize = 14;
-const MIN_CO_READERSHIP_OVERLAP: usize = 3;
 
 pub struct SeriesSampleInput {
     pub meta: SeriesMetadata,
@@ -36,6 +37,11 @@ pub struct ExistingUserSnapshot {
     pub discovery_tip: String,
     pub items: Vec<StoredRecommendationItem>,
     pub model_used: String,
+}
+
+fn elapsed_hours(now: DateTime<Utc>, dt: NaiveDateTime) -> f64 {
+    let mins = (now - dt.and_utc()).num_minutes().max(0) as f64;
+    mins / 60.0
 }
 
 pub async fn fetch_series_for_profiling(
@@ -139,7 +145,6 @@ pub async fn fetch_series_for_profiling(
         latest_chapter_at,
     };
 
-    // Fetch up to 120 published chapters so page-by-page series (e.g. 60+ chapters) are evenly covered
     let chapter_rows = sqlx::query(
         r#"
         SELECT "id", "title", "order"
@@ -169,7 +174,6 @@ pub async fn fetch_series_for_profiling(
 
     let chapter_ids: Vec<i32> = chapter_rows.iter().map(|r| r.get::<i32, _>("id")).collect();
 
-    // Fetch all chapter images in a single batched query (eliminates N+1 queries)
     let mut urls_by_chapter: HashMap<i32, Vec<String>> = HashMap::new();
     if !chapter_ids.is_empty() {
         let img_rows = sqlx::query(
@@ -253,13 +257,6 @@ fn is_cover_or_announcement_chapter(chapter: &ChapterImagesGroup, cover_url: Opt
     keywords.iter().any(|kw| lower.contains(kw))
 }
 
-/// Adaptive 30-image sampler tuned on production Toonoku catalog:
-/// - Slot 0: series cover/banner
-/// - Skips Chapter 1 cover-only/announcement chapter when other story chapters exist
-/// - Keeps imgs[0] ONCE (first multi-image chapter) so Gemini catches +18/+13 warnings, then skips repetitive
-///   disclaimer/title-card imgs[0] on subsequent multi-image chapters (>= 3 images)
-/// - If total story images <= 29: takes 100% of them
-/// - If > 29: allocates ~14 slots to opening chapters + ~15 slots evenly across remaining chapters
 pub fn select_adaptive_series_images(
     cover_url: Option<&str>,
     chapters: &[ChapterImagesGroup],
@@ -365,7 +362,6 @@ pub async fn fetch_existing_profile_hash(
     }))
 }
 
-/// UTF-8 character-safe truncation so Gemini prose never violates PostgreSQL VARCHAR(N) limits
 pub fn truncate_chars(value: &str, max_chars: usize) -> String {
     let trimmed = value.trim();
     if trimmed.chars().count() <= max_chars {
@@ -582,7 +578,7 @@ pub async fn fetch_profiled_catalog(pool: &PgPool) -> Result<Vec<CatalogSeriesEn
     .await
     .context("Failed fetching profiled series catalog")?;
 
-    // Compute bot-filtered Ch1, Ch2, and Ch5 unique readers for format-fair retention
+    // Compute bot-filtered Ch1, Ch2, and Ch5 unique readers for Empirical Bayes retention
     let retention_rows = sqlx::query(
         r#"
         WITH ch_views AS (
@@ -624,7 +620,11 @@ pub async fn fetch_profiled_catalog(pool: &PgPool) -> Result<Vec<CatalogSeriesEn
         let sid: i32 = r.get("seriesId");
         retention_map.insert(
             sid,
-            (r.get("ch1_readers"), r.get("ch2_readers"), r.get("ch5_readers")),
+            (
+                r.get("ch1_readers"),
+                r.get("ch2_readers"),
+                r.get("ch5_readers"),
+            ),
         );
     }
 
@@ -648,29 +648,12 @@ pub async fn fetch_profiled_catalog(pool: &PgPool) -> Result<Vec<CatalogSeriesEn
         let (ch1, ch2, ch5) = retention_map
             .get(&series_id)
             .copied()
-            .unwrap_or((10.0, 4.0, 2.0));
+            .unwrap_or((0.0, 0.0, 0.0));
 
-        let retention_rate = if ch1 <= 0.0 {
-            0.38
-        } else if avg_images_per_chapter <= 2.0 && chapters_count >= 5 {
-            (ch5 / ch1).clamp(0.0, 1.0)
-        } else if chapters_count >= 2 {
-            (ch2 / ch1).clamp(0.0, 1.0)
+        let target_readers = if avg_images_per_chapter <= 2.0 && chapters_count >= 5 {
+            ch5
         } else {
-            0.38
-        };
-
-        let bookmark_ratio = if ch1 > 0.0 {
-            (bookmark_count as f64 / ch1).clamp(0.0, 1.0)
-        } else {
-            0.12
-        };
-
-        let like_denom = ch1 * (chapters_count.clamp(1, 5) as f64);
-        let like_ratio = if like_denom > 0.0 {
-            (chapter_like_count as f64 / like_denom).clamp(0.0, 1.0)
-        } else {
-            0.10
+            ch2
         };
 
         entries.push(CatalogSeriesEntry {
@@ -713,81 +696,68 @@ pub async fn fetch_profiled_catalog(pool: &PgPool) -> Result<Vec<CatalogSeriesEn
                 embedding: r.get("embedding"),
                 model_version: r.get("modelVersion"),
             },
-            retention_rate,
-            bookmark_ratio,
-            like_ratio,
+            ch1_readers: ch1,
+            target_readers,
+            bookmark_count: bookmark_count.max(0) as f64,
+            chapter_like_count: chapter_like_count.max(0) as f64,
         });
     }
 
     Ok(entries)
 }
 
-/// Computes lightweight item-to-item reader co-readership cosine similarity in RAM (< 2ms for Toonoku's catalog).
-/// Combines logged-in View, Bookmark (= follow), and chapter LIKE interactions.
-pub async fn fetch_co_readership_matrix(pool: &PgPool) -> Result<CoReadershipMap> {
+/// Fetches the weighted global User <-> Series bipartite interaction graph for Personalized PageRank.
+/// Combines logged-in Views (1.0), Completed Telemetry (1.8), Bookmarks (2.2), and Chapter Likes (1.5).
+pub async fn fetch_bipartite_graph(pool: &PgPool) -> Result<BipartiteGraph> {
     let rows = sqlx::query(
         r#"
-        SELECT DISTINCT uid, sid FROM (
-            SELECT v."userId" AS uid, c."seriesId" AS sid
+        SELECT uid, sid, SUM(w)::float8 AS total_w
+        FROM (
+            SELECT v."userId" AS uid, c."seriesId" AS sid, 1.0::float8 AS w
             FROM "View" v
             INNER JOIN "Chapter" c ON c."id" = v."chapterId"
             WHERE v."userId" IS NOT NULL AND c."deletedAt" IS NULL
-            UNION
-            SELECT b."userId" AS uid, b."seriesId" AS sid
+            GROUP BY v."userId", c."seriesId"
+
+            UNION ALL
+
+            SELECT t."userId" AS uid, t."seriesId" AS sid, 1.8::float8 AS w
+            FROM "ChapterReadTelemetry" t
+            WHERE t."completed" = true
+            GROUP BY t."userId", t."seriesId"
+
+            UNION ALL
+
+            SELECT b."userId" AS uid, b."seriesId" AS sid, 2.2::float8 AS w
             FROM "Bookmark" b
-            UNION
-            SELECT l."userId" AS uid, c."seriesId" AS sid
+
+            UNION ALL
+
+            SELECT l."userId" AS uid, c."seriesId" AS sid, 1.5::float8 AS w
             FROM "Like" l
             INNER JOIN "Chapter" c ON c."id" = l."chapterId"
             WHERE l."chapterId" IS NOT NULL AND l."type" = 'LIKE' AND c."deletedAt" IS NULL
-        ) interactions
-        INNER JOIN "Series" s ON s."id" = interactions.sid
+            GROUP BY l."userId", c."seriesId"
+        ) raw_edges
+        INNER JOIN "Series" s ON s."id" = raw_edges.sid
         WHERE s."deletedAt" IS NULL AND s."verified" = true AND s."unlisted" = false
+        GROUP BY uid, sid
         "#,
     )
     .fetch_all(pool)
     .await
     .unwrap_or_default();
 
-    let mut fans_by_series: HashMap<i32, HashSet<i32>> = HashMap::new();
-    for r in rows {
-        let uid: i32 = r.get("uid");
-        let sid: i32 = r.get("sid");
-        fans_by_series.entry(sid).or_default().insert(uid);
-    }
+    let edges: Vec<BipartiteEdge> = rows
+        .into_iter()
+        .map(|r| BipartiteEdge {
+            user_id: r.get("uid"),
+            series_id: r.get("sid"),
+            weight: r.get("total_w"),
+        })
+        .collect();
 
-    let series_ids: Vec<i32> = fans_by_series.keys().copied().collect();
-    let mut matrix: CoReadershipMap = HashMap::new();
-
-    for i in 0..series_ids.len() {
-        let a = series_ids[i];
-        let fans_a = &fans_by_series[&a];
-        if fans_a.len() < MIN_CO_READERSHIP_OVERLAP {
-            continue;
-        }
-        for j in (i + 1)..series_ids.len() {
-            let b = series_ids[j];
-            let fans_b = &fans_by_series[&b];
-            if fans_b.len() < MIN_CO_READERSHIP_OVERLAP {
-                continue;
-            }
-            let overlap = if fans_a.len() <= fans_b.len() {
-                fans_a.iter().filter(|u| fans_b.contains(u)).count()
-            } else {
-                fans_b.iter().filter(|u| fans_a.contains(u)).count()
-            };
-            if overlap < MIN_CO_READERSHIP_OVERLAP {
-                continue;
-            }
-            let sim = (overlap as f64) / ((fans_a.len() as f64) * (fans_b.len() as f64)).sqrt();
-            if sim > 0.05 {
-                matrix.entry(a).or_default().push((b, sim));
-                matrix.entry(b).or_default().push((a, sim));
-            }
-        }
-    }
-
-    Ok(matrix)
+    Ok(build_bipartite_graph(&edges))
 }
 
 pub async fn fetch_user_signals(pool: &PgPool, user_id: i32) -> Result<UserSignalBundle> {
@@ -808,20 +778,30 @@ pub async fn fetch_user_signals(pool: &PgPool, user_id: i32) -> Result<UserSigna
             signals.push(UserSignal {
                 series_id: sid,
                 weight: 3.0,
-                age_days: 0.0,
+                age_hours: 0.0,
                 is_negative: false,
             });
         }
     }
 
-    // 2. Aggregated per-series ChapterReadTelemetry (Prisma timestamp without time zone -> NaiveDateTime)
+    // 2. Aggregated per-series ChapterReadTelemetry including partial engagement & 2h binge velocity
     let tel_rows = sqlx::query(
         r#"
         SELECT
             "seriesId",
             COUNT(*) FILTER (WHERE "completed" = true)::int AS completed_chapters,
+            COUNT(*) FILTER (
+                WHERE "completed" = false
+                  AND "earlyBounce" = false
+                  AND "maxScrollPct" >= 30
+                  AND "dwellSeconds" >= 20
+            )::int AS partial_engaged_chapters,
             COALESCE(SUM("dwellSeconds"), 0)::int AS total_dwell_seconds,
             COUNT(*) FILTER (WHERE "earlyBounce" = true)::int AS early_bounce_chapters,
+            COUNT(*) FILTER (
+                WHERE "completed" = true
+                  AND "lastReadAt" >= NOW() - INTERVAL '2 hours'
+            )::int AS binge_chapters_2h,
             MAX("lastReadAt") AS latest_read_at
         FROM "ChapterReadTelemetry"
         WHERE "userId" = $1
@@ -842,13 +822,15 @@ pub async fn fetch_user_signals(pool: &PgPool, user_id: i32) -> Result<UserSigna
         read_summaries.push(UserSeriesReadSummary {
             series_id: sid,
             completed_chapters: r.get("completed_chapters"),
+            partial_engaged_chapters: r.get("partial_engaged_chapters"),
             total_dwell_seconds: r.get("total_dwell_seconds"),
             early_bounce_chapters: r.get("early_bounce_chapters"),
-            latest_age_days: (now - latest_read.and_utc()).num_days().max(0) as f64,
+            binge_chapters_2h: r.get("binge_chapters_2h"),
+            latest_age_hours: elapsed_hours(now, latest_read),
         });
     }
 
-    // 3. Historical Views (for series read before telemetry rollout, aggregated per series)
+    // 3. Historical Views (for series read before telemetry rollout)
     let view_rows = sqlx::query(
         r#"
         SELECT
@@ -874,9 +856,11 @@ pub async fn fetch_user_signals(pool: &PgPool, user_id: i32) -> Result<UserSigna
             read_summaries.push(UserSeriesReadSummary {
                 series_id: sid,
                 completed_chapters: chapters_viewed.max(1),
+                partial_engaged_chapters: 0,
                 total_dwell_seconds: 0,
                 early_bounce_chapters: 0,
-                latest_age_days: (now - last_seen.and_utc()).num_days().max(0) as f64,
+                binge_chapters_2h: 0,
+                latest_age_hours: elapsed_hours(now, last_seen),
             });
         }
     }
@@ -895,12 +879,12 @@ pub async fn fetch_user_signals(pool: &PgPool, user_id: i32) -> Result<UserSigna
         signals.push(UserSignal {
             series_id: sid,
             weight: 2.2,
-            age_days: (now - created_at.and_utc()).num_days().max(0) as f64,
+            age_hours: elapsed_hours(now, created_at),
             is_negative: false,
         });
     }
 
-    // 5. Chapter Likes (+1.6 per series capped) & Dislikes (-2.5 per series)
+    // 5. Chapter Likes (+1.6) & Dislikes (-2.5)
     let like_rows = sqlx::query(
         r#"
         SELECT c."seriesId", l."type"::text AS like_type, MAX(l."createdAt") AS latest_at
@@ -922,7 +906,7 @@ pub async fn fetch_user_signals(pool: &PgPool, user_id: i32) -> Result<UserSigna
         signals.push(UserSignal {
             series_id: sid,
             weight: if is_dislike { 2.5 } else { 1.6 },
-            age_days: (now - latest_at.and_utc()).num_days().max(0) as f64,
+            age_hours: elapsed_hours(now, latest_at),
             is_negative: is_dislike,
         });
     }
@@ -948,7 +932,7 @@ pub async fn fetch_user_signals(pool: &PgPool, user_id: i32) -> Result<UserSigna
             signals.push(UserSignal {
                 series_id,
                 weight: 1.3,
-                age_days: (now - created_at.and_utc()).num_days().max(0) as f64,
+                age_hours: elapsed_hours(now, created_at),
                 is_negative: false,
             });
         }
@@ -980,20 +964,51 @@ pub async fn fetch_user_signals(pool: &PgPool, user_id: i32) -> Result<UserSigna
             signals.push(UserSignal {
                 series_id: sid,
                 weight: 3.0,
-                age_days: (now - updated_at.and_utc()).num_days().max(0) as f64,
+                age_hours: elapsed_hours(now, updated_at),
                 is_negative: true,
             });
         } else if action == "INTERESTED" {
             signals.push(UserSignal {
                 series_id: sid,
                 weight: 1.5,
-                age_days: (now - updated_at.and_utc()).num_days().max(0) as f64,
+                age_hours: elapsed_hours(now, updated_at),
                 is_negative: false,
             });
         }
     }
 
-    // 8. Explicit taste preferences
+    // 8. Recent unclicked impressions for Impression Fatigue (graceful fallback if table not migrated yet)
+    let mut unclicked_impressions: HashMap<i32, u32> = HashMap::new();
+    match sqlx::query(
+        r#"
+        SELECT "seriesId", COUNT(*)::bigint AS cnt
+        FROM "RecommendationImpression"
+        WHERE "userId" = $1
+          AND "clicked" = false
+          AND "dismissed" = false
+          AND "shownAt" >= NOW() - INTERVAL '14 days'
+        GROUP BY "seriesId"
+        "#,
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(imp_rows) => {
+            for r in imp_rows {
+                let sid: i32 = r.get("seriesId");
+                let cnt: i64 = r.get("cnt");
+                if cnt > 0 {
+                    unclicked_impressions.insert(sid, cnt.min(u32::MAX as i64) as u32);
+                }
+            }
+        }
+        Err(err) => {
+            warn!(error = %err, "RecommendationImpression table unavailable; skipping fatigue lookup");
+        }
+    }
+
+    // 9. Explicit taste preferences
     let preferences = sqlx::query(
         r#"
         SELECT "preferredMoods", "preferredTropes", "preferredArtStyles", "avoidedGenres"
@@ -1017,8 +1032,122 @@ pub async fn fetch_user_signals(pool: &PgPool, user_id: i32) -> Result<UserSigna
         read_summaries,
         read_series_ids: read_series_set.into_iter().collect(),
         dismissed_series_ids,
+        unclicked_impressions,
         preferences,
     })
+}
+
+/// Loads recent rewarded (or aged unclicked) impressions for online LinUCB Bandit fitting.
+/// Gracefully returns empty Vec if RecommendationImpression table is not yet migrated.
+pub async fn fetch_bandit_reward_observations(
+    pool: &PgPool,
+) -> Result<Vec<BanditRewardObservation>> {
+    let rows = match sqlx::query(
+        r#"
+        SELECT
+            "segment",
+            "featureVector",
+            CASE
+                WHEN "reward" IS NOT NULL THEN "reward"
+                ELSE -0.05::float8
+            END AS effective_reward
+        FROM "RecommendationImpression"
+        WHERE (
+            "reward" IS NOT NULL
+            OR (
+                "clicked" = false
+                AND "dismissed" = false
+                AND "shownAt" <= NOW() - INTERVAL '72 hours'
+            )
+        )
+        AND "shownAt" >= NOW() - INTERVAL '90 days'
+        ORDER BY "shownAt" DESC
+        LIMIT 5000
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            warn!(error = %err, "RecommendationImpression unavailable for LinUCB fitting; using priors");
+            return Ok(Vec::new());
+        }
+    };
+
+    let mut obs = Vec::with_capacity(rows.len());
+    for r in rows {
+        let segment: String = r.get("segment");
+        let fv_val: serde_json::Value = r.get("featureVector");
+        let reward: f64 = r.get("effective_reward");
+        if let Ok(vec) = serde_json::from_value::<Vec<f64>>(fv_val) {
+            if vec.len() == BANDIT_DIM && vec.iter().all(|v| v.is_finite()) && reward.is_finite() {
+                let mut features = [0.0_f64; BANDIT_DIM];
+                features.copy_from_slice(&vec);
+                obs.push(BanditRewardObservation {
+                    segment,
+                    features,
+                    reward,
+                });
+            }
+        }
+    }
+    Ok(obs)
+}
+
+/// Persists fitted LinUCB segment weights to PostgreSQL so Admin Panel & backend can inspect them.
+pub async fn upsert_bandit_model_state(pool: &PgPool, state: &BanditModelState) {
+    let Ok(weights_json) = serde_json::to_value(state.learned_weights) else {
+        return;
+    };
+    let Ok(matrix_a_json) = serde_json::to_value(state.matrix_a) else {
+        return;
+    };
+    let Ok(vector_b_json) = serde_json::to_value(state.vector_b) else {
+        return;
+    };
+
+    if let Err(err) = sqlx::query(
+        r#"
+        INSERT INTO "RecommendationBanditState" (
+            "segment",
+            "sampleCount",
+            "positiveCount",
+            "negativeCount",
+            "learnedWeights",
+            "matrixA",
+            "vectorB",
+            "alpha",
+            "avgReward",
+            "updatedAt"
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+        ON CONFLICT ("segment") DO UPDATE SET
+            "sampleCount" = EXCLUDED."sampleCount",
+            "positiveCount" = EXCLUDED."positiveCount",
+            "negativeCount" = EXCLUDED."negativeCount",
+            "learnedWeights" = EXCLUDED."learnedWeights",
+            "matrixA" = EXCLUDED."matrixA",
+            "vectorB" = EXCLUDED."vectorB",
+            "alpha" = EXCLUDED."alpha",
+            "avgReward" = EXCLUDED."avgReward",
+            "updatedAt" = NOW()
+        "#,
+    )
+    .bind(truncate_chars(&state.segment, 40))
+    .bind(state.sample_count)
+    .bind(state.positive_count)
+    .bind(state.negative_count)
+    .bind(weights_json)
+    .bind(matrix_a_json)
+    .bind(vector_b_json)
+    .bind(state.alpha)
+    .bind(state.avg_reward)
+    .execute(pool)
+    .await
+    {
+        warn!(segment = %state.segment, error = %err, "Failed persisting RecommendationBanditState");
+    }
 }
 
 pub async fn fetch_existing_user_snapshot(

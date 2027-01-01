@@ -1,14 +1,15 @@
 use crate::db::{self, MAX_SAMPLED_IMAGES};
 use crate::gemini::{deterministic_fallback_embedding, normalize_visual_format, GeminiClient};
 use crate::image_prep::download_and_prepare_tiles;
-use crate::math::{genre_to_turkish, score_and_select_candidates};
 use crate::telemetry::RuntimeTelemetry;
 use crate::types::{
-    CatalogSeriesEntry, CoReadershipMap, SeriesAiProfileData, UserSnapshotCachePayload,
+    BanditModelState, BipartiteGraph, CatalogSeriesEntry, SeriesAiProfileData,
+    UserSimulationDebug, UserSnapshotCachePayload,
 };
 use anyhow::Result;
 use chrono::{Duration, Utc};
 use futures_util::stream::{self, StreamExt};
+use recsys_engine::{fit_linucb_segment, genre_to_turkish, score_and_explain};
 use redis::aio::ConnectionManager;
 use redis::AsyncCommands;
 use reqwest::Client;
@@ -24,10 +25,12 @@ const REDIS_USER_REC_PREFIX: &str = "ai:rec:user:";
 const REDIS_USER_REC_TTL_SECONDS: u64 = 24 * 3600;
 pub const CATALOG_CACHE_TTL_SECONDS: u64 = 60;
 const IMAGE_DOWNLOAD_CONCURRENCY: usize = 6;
+const BANDIT_SEGMENTS: [&str; 3] = ["global", "new_reader", "veteran_reader"];
 
-struct CachedCatalog {
+struct CachedEngineContext {
     catalog: Arc<Vec<CatalogSeriesEntry>>,
-    co_readership: Arc<CoReadershipMap>,
+    bipartite_graph: Arc<BipartiteGraph>,
+    bandit_models: Arc<HashMap<String, BanditModelState>>,
     fetched_at: Instant,
 }
 
@@ -38,7 +41,7 @@ pub struct RecommendationProcessor {
     http: Client,
     gemini: GeminiClient,
     telemetry: Arc<RuntimeTelemetry>,
-    catalog_cache: Arc<RwLock<Option<CachedCatalog>>>,
+    engine_cache: Arc<RwLock<Option<CachedEngineContext>>>,
 }
 
 impl RecommendationProcessor {
@@ -55,7 +58,7 @@ impl RecommendationProcessor {
             http,
             gemini,
             telemetry,
-            catalog_cache: Arc::new(RwLock::new(None)),
+            engine_cache: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -63,47 +66,94 @@ impl RecommendationProcessor {
         &self.telemetry
     }
 
-    async fn get_cached_catalog_and_co_read(
+    async fn get_cached_engine_context(
         &self,
-    ) -> Result<(Arc<Vec<CatalogSeriesEntry>>, Arc<CoReadershipMap>)> {
+    ) -> Result<(
+        Arc<Vec<CatalogSeriesEntry>>,
+        Arc<BipartiteGraph>,
+        Arc<HashMap<String, BanditModelState>>,
+    )> {
         {
-            let guard = self.catalog_cache.read().await;
+            let guard = self.engine_cache.read().await;
             if let Some(cached) = guard.as_ref() {
                 if cached.fetched_at.elapsed().as_secs() < CATALOG_CACHE_TTL_SECONDS {
-                    return Ok((cached.catalog.clone(), cached.co_readership.clone()));
+                    return Ok((
+                        cached.catalog.clone(),
+                        cached.bipartite_graph.clone(),
+                        cached.bandit_models.clone(),
+                    ));
                 }
             }
         }
 
-        let (catalog, co_readership) = tokio::try_join!(
+        let (catalog, bipartite_graph, observations) = tokio::try_join!(
             db::fetch_profiled_catalog(&self.pool),
-            db::fetch_co_readership_matrix(&self.pool)
+            db::fetch_bipartite_graph(&self.pool),
+            db::fetch_bandit_reward_observations(&self.pool)
         )?;
+
+        // Fit online Contextual LinUCB bandit models per segment & persist snapshot to Postgres
+        let mut bandit_models: HashMap<String, BanditModelState> = HashMap::new();
+        for seg in BANDIT_SEGMENTS {
+            let state = fit_linucb_segment(seg, &observations);
+            db::upsert_bandit_model_state(&self.pool, &state).await;
+            bandit_models.insert(seg.to_string(), state);
+        }
+
         let catalog_arc = Arc::new(catalog);
-        let co_arc = Arc::new(co_readership);
+        let graph_arc = Arc::new(bipartite_graph);
+        let bandit_arc = Arc::new(bandit_models);
 
         self.telemetry
-            .update_catalog_cache(catalog_arc.len(), co_arc.len());
+            .update_catalog_cache(catalog_arc.len(), graph_arc.series_to_users.len());
 
-        let mut guard = self.catalog_cache.write().await;
-        *guard = Some(CachedCatalog {
+        let mut guard = self.engine_cache.write().await;
+        *guard = Some(CachedEngineContext {
             catalog: catalog_arc.clone(),
-            co_readership: co_arc.clone(),
+            bipartite_graph: graph_arc.clone(),
+            bandit_models: bandit_arc.clone(),
             fetched_at: Instant::now(),
         });
-        Ok((catalog_arc, co_arc))
+        Ok((catalog_arc, graph_arc, bandit_arc))
     }
 
     async fn invalidate_catalog_cache(&self) {
-        let mut guard = self.catalog_cache.write().await;
+        let mut guard = self.engine_cache.write().await;
         *guard = None;
         self.telemetry.clear_catalog_cache();
+    }
+
+    /// Live read-only simulation of all 7 scoring layers for the Admin Score & Bandit Simulator UI.
+    /// Zero LLM calls ($0), zero DB writes to user snapshot.
+    pub async fn simulate_user(&self, user_id: i32) -> Result<Option<UserSimulationDebug>> {
+        let (catalog, bipartite_graph, bandit_models) = self.get_cached_engine_context().await?;
+        if catalog.is_empty() {
+            return Ok(None);
+        }
+        let bundle = db::fetch_user_signals(&self.pool, user_id).await?;
+        let res = score_and_explain(&bundle, &catalog, &bipartite_graph, &bandit_models);
+        Ok(Some(res.debug))
+    }
+
+    /// Returns currently active LinUCB bandit states across all segments.
+    pub async fn get_bandit_states(&self) -> Result<Vec<BanditModelState>> {
+        let (_, _, bandit_models) = self.get_cached_engine_context().await?;
+        let mut states: Vec<BanditModelState> = BANDIT_SEGMENTS
+            .iter()
+            .filter_map(|seg| bandit_models.get(*seg).cloned())
+            .collect();
+        if states.is_empty() {
+            states = bandit_models.values().cloned().collect();
+        }
+        Ok(states)
     }
 
     pub async fn process_series_profile(&self, series_id: i32, force: bool) -> Result<bool> {
         let started = Instant::now();
         self.telemetry.inc_series_in_flight();
-        let res = self.process_series_profile_inner(series_id, force, started).await;
+        let res = self
+            .process_series_profile_inner(series_id, force, started)
+            .await;
         self.telemetry.dec_series_in_flight();
         if let Err(err) = &res {
             self.telemetry.record_series_event(
@@ -173,7 +223,6 @@ impl RecommendationProcessor {
             }
         }
 
-        // Concurrent bounded (6x) image download & 768px tile preparation preserving exact order
         let mut base64_jpegs: Vec<String> = Vec::new();
         if self.gemini.is_configured() {
             let total_urls = sample.sampled_image_urls.len();
@@ -219,7 +268,6 @@ impl RecommendationProcessor {
         }
 
         let synopsis = sample.meta.synopsis.as_deref().unwrap_or("");
-        // Propagate transient Gemini errors to RabbitMQ retry instead of poisoning SeriesAiProfile with fallback!
         let gemini_analysis = self
             .gemini
             .analyze_series(
@@ -332,7 +380,10 @@ impl RecommendationProcessor {
             started.elapsed().as_millis() as u64,
             &model_version,
             base64_jpegs.len(),
-            format!("{} ({:.1} panel/img)", visual_format, estimated_panels_per_image),
+            format!(
+                "{} ({:.1} panel/img)",
+                visual_format, estimated_panels_per_image
+            ),
         );
         info!(
             series_id,
@@ -373,9 +424,12 @@ impl RecommendationProcessor {
         force_llm: bool,
         started: Instant,
     ) -> Result<()> {
-        let (catalog, co_readership) = self.get_cached_catalog_and_co_read().await?;
+        let (catalog, bipartite_graph, bandit_models) = self.get_cached_engine_context().await?;
         if catalog.is_empty() {
-            warn!(user_id, "No profiled series in catalog yet; skipping recommendation compute");
+            warn!(
+                user_id,
+                "No profiled series in catalog yet; skipping recommendation compute"
+            );
             return Ok(());
         }
 
@@ -383,7 +437,7 @@ impl RecommendationProcessor {
             db::fetch_user_signals(&self.pool, user_id),
             db::fetch_existing_user_snapshot(&self.pool, user_id)
         )?;
-        let math_res = score_and_select_candidates(&bundle, &catalog, &co_readership);
+        let math_res = score_and_explain(&bundle, &catalog, &bipartite_graph, &bandit_models);
 
         let catalog_lookup: HashMap<i32, &CatalogSeriesEntry> =
             catalog.iter().map(|c| (c.meta.id, c)).collect();
@@ -403,8 +457,6 @@ impl RecommendationProcessor {
         let mut status = "FALLBACK".to_string();
         let mut reused_existing_copy = false;
 
-        // Honor force_llm: if !force_llm and existing READY snapshot has the exact same 6 series IDs,
-        // reuse its Gemini Turkish copy for $0 while still updating scores, Taste DNA axes, and TTL.
         if !force_llm {
             if let Some(prev) = existing_snapshot.as_ref() {
                 let prev_ids: Vec<i32> = prev.items.iter().map(|i| i.series_id).collect();
@@ -516,7 +568,9 @@ impl RecommendationProcessor {
         if let Ok(serialized) = serde_json::to_string(&cache_payload) {
             let mut conn = self.redis.clone();
             let key = format!("{}{}", REDIS_USER_REC_PREFIX, user_id);
-            let _: Result<(), _> = conn.set_ex(key, serialized, REDIS_USER_REC_TTL_SECONDS).await;
+            let _: Result<(), _> = conn
+                .set_ex(key, serialized, REDIS_USER_REC_TTL_SECONDS)
+                .await;
         }
 
         metrics::counter!("ai_user_recommendations_computed_total").increment(1);
@@ -526,14 +580,23 @@ impl RecommendationProcessor {
             started.elapsed().as_millis() as u64,
             &model_used,
             format!(
-                "{} · {} öneri{}",
+                "{} · {} öneri · {} küme · λ={:.2}{}",
                 reader_archetype,
                 cache_payload.items.len(),
-                if reused_existing_copy { " ($0 reuse)" } else { "" }
+                math_res.debug.clusters.len(),
+                math_res.debug.dynamic_mmr_lambda,
+                if reused_existing_copy {
+                    " ($0 reuse)"
+                } else {
+                    ""
+                }
             ),
         );
         info!(
             user_id,
+            segment = %math_res.segment,
+            clusters = math_res.debug.clusters.len(),
+            mmr_lambda = math_res.debug.dynamic_mmr_lambda,
             model = %cache_payload.model_used,
             items = cache_payload.items.len(),
             reused_existing_copy,
@@ -544,7 +607,10 @@ impl RecommendationProcessor {
 
     pub async fn backfill_series(&self, force: bool) -> Result<(usize, usize)> {
         let ids = db::list_verified_series_ids(&self.pool, !force).await?;
-        info!(count = ids.len(), force, "Starting series AI profile backfill");
+        info!(
+            count = ids.len(),
+            force, "Starting series AI profile backfill"
+        );
         let mut updated = 0usize;
         let mut failed = 0usize;
 
