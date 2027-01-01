@@ -7,6 +7,8 @@ mod image_prep;
 mod processor;
 mod rabbit;
 mod telemetry;
+mod trend_db;
+mod trend_runner;
 mod types;
 
 use anyhow::{anyhow, Context, Result};
@@ -49,6 +51,8 @@ enum Command {
         #[arg(long)]
         user_id: i32,
     },
+    /// Immediately compute and persist dynamic Trending rankings
+    RecomputeTrends,
 }
 
 #[tokio::main]
@@ -121,6 +125,8 @@ async fn main() -> Result<()> {
         runtime_telemetry.clone(),
     );
 
+    let trend_service = trend_runner::TrendService::new(pool.clone(), redis_conn.clone());
+
     match cli.command {
         Command::Healthcheck => unreachable!(),
         Command::BackfillSeries { force } => {
@@ -133,6 +139,15 @@ async fn main() -> Result<()> {
             info!(user_id, "User recommendation recompute completed");
             Ok(())
         }
+        Command::RecomputeTrends => {
+            let out = trend_service.run_once(true).await?;
+            info!(
+                series = out.total_series_evaluated,
+                top1 = out.rankings.first().map(|r| r.title.as_str()).unwrap_or("-"),
+                "Manual trend recompute completed"
+            );
+            Ok(())
+        }
         Command::Serve => {
             let prometheus = PrometheusBuilder::new()
                 .install_recorder()
@@ -142,6 +157,9 @@ async fn main() -> Result<()> {
             let rabbit_ready = Arc::new(AtomicBool::new(false));
 
             spawn_shutdown_listener(shutdown.clone());
+            trend_service
+                .clone()
+                .spawn_periodic_loop(cfg.trend_interval_seconds, shutdown.clone());
 
             let http_state = http::HttpState {
                 pool,
@@ -154,6 +172,7 @@ async fn main() -> Result<()> {
                 user_prefetch: cfg.user_prefetch,
                 telemetry: processor.telemetry().clone(),
                 processor: processor.clone(),
+                trend_service,
                 prometheus,
             };
 

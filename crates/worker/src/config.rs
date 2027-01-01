@@ -16,6 +16,7 @@ pub struct Config {
     pub http_addr: SocketAddr,
     pub series_prefetch: u16,
     pub user_prefetch: u16,
+    pub trend_interval_seconds: u64,
 }
 
 impl Config {
@@ -66,6 +67,12 @@ impl Config {
             .filter(|v| *v > 0)
             .unwrap_or(5);
 
+        let trend_interval_seconds = env::var("TREND_INTERVAL_SECONDS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v >= 60)
+            .unwrap_or(900);
+
         Ok(Self {
             database_url,
             redis_url,
@@ -78,6 +85,7 @@ impl Config {
             http_addr,
             series_prefetch,
             user_prefetch,
+            trend_interval_seconds,
         })
     }
 }

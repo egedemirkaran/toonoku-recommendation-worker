@@ -8,15 +8,17 @@ RUN apt-get update \
 # Cache Cargo workspace dependencies separately from application source
 COPY Cargo.toml Cargo.lock* ./
 COPY crates/recsys-engine/Cargo.toml crates/recsys-engine/Cargo.toml
+COPY crates/trend-engine/Cargo.toml crates/trend-engine/Cargo.toml
 COPY crates/worker/Cargo.toml crates/worker/Cargo.toml
-RUN mkdir -p crates/recsys-engine/src crates/worker/src \
+RUN mkdir -p crates/recsys-engine/src crates/trend-engine/src crates/worker/src \
     && echo "" > crates/recsys-engine/src/lib.rs \
+    && echo "" > crates/trend-engine/src/lib.rs \
     && echo "fn main() {}" > crates/worker/src/main.rs \
     && cargo build --release --bin recommendation-worker \
-    && rm -rf crates/recsys-engine/src crates/worker/src
+    && rm -rf crates/recsys-engine/src crates/trend-engine/src crates/worker/src
 
 COPY crates ./crates
-RUN touch crates/recsys-engine/src/lib.rs crates/worker/src/main.rs \
+RUN touch crates/recsys-engine/src/lib.rs crates/trend-engine/src/lib.rs crates/worker/src/main.rs \
     && cargo build --release --bin recommendation-worker
 
 FROM debian:bookworm-slim AS runtime

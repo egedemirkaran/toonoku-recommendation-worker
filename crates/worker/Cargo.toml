@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 recsys-engine = { path = "../recsys-engine" }
+trend-engine = { path = "../trend-engine" }
 anyhow = "1"
 axum = "0.8"
 base64 = "0.22"

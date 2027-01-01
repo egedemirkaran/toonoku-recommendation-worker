@@ -2580,7 +2580,7 @@ dependencies = [
 
 [[package]]
 name = "recommendation-worker"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2606,11 +2606,12 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "trend-engine",
 ]
 
 [[package]]
 name = "recsys-engine"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "serde",
@@ -3764,6 +3765,15 @@ dependencies = [
  "tracing-core",
  "tracing-log",
  "tracing-serde",
+]
+
+[[package]]
+name = "trend-engine"
+version = "0.4.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

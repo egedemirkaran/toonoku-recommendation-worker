@@ -1,5 +1,6 @@
 use crate::processor::RecommendationProcessor;
 use crate::telemetry::RuntimeTelemetry;
+use crate::trend_runner::TrendService;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -27,6 +28,7 @@ pub struct HttpState {
     pub user_prefetch: u16,
     pub telemetry: Arc<RuntimeTelemetry>,
     pub processor: RecommendationProcessor,
+    pub trend_service: TrendService,
     pub prometheus: PrometheusHandle,
 }
 
@@ -43,6 +45,8 @@ pub async fn serve_http(
         .route("/debug/simulate/{user_id}", get(debug_simulate_user))
         .route("/debug/bandit", get(debug_bandit_states))
         .route("/compute/user/{user_id}", post(compute_user_sync))
+        .route("/trends/explain", get(trends_explain))
+        .route("/trends/recompute", post(trends_recompute))
         .route("/metrics", get(metrics_handler))
         .with_state(state);
 
@@ -179,6 +183,32 @@ async fn compute_user_sync(
         ),
         Err(err) => {
             warn!(user_id, error = %format!("{err:#}"), "Sync user compute failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("{err:#}") })),
+            )
+        }
+    }
+}
+
+async fn trends_explain(State(state): State<HttpState>) -> impl IntoResponse {
+    match state.trend_service.explain_live().await {
+        Ok(out) => (StatusCode::OK, Json(json!({ "ok": true, "data": out }))),
+        Err(err) => {
+            warn!(error = %format!("{err:#}"), "Trend explain failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("{err:#}") })),
+            )
+        }
+    }
+}
+
+async fn trends_recompute(State(state): State<HttpState>) -> impl IntoResponse {
+    match state.trend_service.run_once(true).await {
+        Ok(out) => (StatusCode::OK, Json(json!({ "ok": true, "data": out }))),
+        Err(err) => {
+            warn!(error = %format!("{err:#}"), "Trend recompute failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "ok": false, "error": format!("{err:#}") })),
