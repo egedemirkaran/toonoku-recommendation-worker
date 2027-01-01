@@ -10,18 +10,18 @@ Bu doküman, **`toonoku-discovery-engine`** Cargo workspace'i içindeki **`crate
 
 ```mermaid
 flowchart LR
-    U["Okuyucu (Frontend / Reader)"] -->|Telemetri, Tıklama, Beğeni, Yer İmi, Kalibrasyon| API["Backend API (Bun / Elysia)"]
-    API -->|Seri Profilleme & Debounced Okuma| OUT[("PostgreSQL<br/>RecommendationOutbox")]
-    OUT -->|Outbox Relay| RMQ[["RabbitMQ (toonoku.domain)"]]
-    RMQ -->|ai.series.profile.requested| DE["toonoku-discovery-engine<br/>(Rust Worker v0.4.0)"]
-    RMQ -->|ai.user.recommend.requested| DE
-    API -->|Anlık Senkron Hesaplama (~15ms)<br/>POST /compute/user/:id| DE
-    API -->|Canlı Skor Simülatörü ($0)<br/>GET /debug/simulate/:id| DE
-    DE -->|Tek Seferlik Seri Analizi<br/>30 Görsel @ 768px + Embedding| GEM["Gemini 3.5 Flash-Lite<br/>& gemini-embedding-001"]
-    DE -->|SeriesAiProfile, Snapshot,<br/>BanditState| PG[("PostgreSQL")]
-    DE -->|24s Snapshot Cache & Günlük Bütçe| RD[("Redis")]
-    API -->|Anlık Okuma (<5ms)| RD
-    API -->|Impression / Click / Read Reward| PG
+    U["Okuyucu - Frontend ve Reader"] -->|"Telemetri, Tıklama, Beğeni, Yer İmi, Kalibrasyon"| API["Backend API - Bun / Elysia"]
+    API -->|"Seri Profilleme ve Arka Plan Okuma"| OUT[("PostgreSQL RecommendationOutbox")]
+    OUT -->|"Outbox Relay"| RMQ[["RabbitMQ toonoku.domain"]]
+    RMQ -->|"ai.series.profile.requested"| DE["toonoku-discovery-engine v0.4.0"]
+    RMQ -->|"ai.user.recommend.requested"| DE
+    API -->|"Anlık Senkron ~15ms POST /compute/user/id"| DE
+    API -->|"Canlı Simülatör $0 GET /debug/simulate/id"| DE
+    DE -->|"Tek Seferlik 30 Görsel @ 768px + Embedding"| GEM["Gemini 3.5 Flash-Lite ve Embedding-001"]
+    DE -->|"SeriesAiProfile, Snapshot, BanditState"| PG[("PostgreSQL")]
+    DE -->|"24s Snapshot Cache ve Günlük Bütçe"| RD[("Redis")]
+    API -->|"Anlık Okuma"| RD
+    API -->|"Impression / Click / Read Reward"| PG
 ```
 
 ### İlgili Kaynak Dosyaları

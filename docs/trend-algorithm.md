@@ -27,15 +27,17 @@ Eski `trending.ts` günde 1 kez (`00:00`) çalışıyor ve `trending.json`'daki 
 
 ```mermaid
 flowchart LR
-    EV["Son 30 Gün Olayları<br/>(Bot-Filtreli View + Telemetry<br/>+ Bookmark + Like + Comment)"] --> L1["Katman 1 & 3<br/>Format-Adil EAU + 1/k√k<br/>+ 48s Aktör Entropisi<br/>+ Hawkes Üstel Sönümleme"]
-    L1 --> L2["Katman 2<br/>Diurnal Normalize +<br/>Poisson-Gamma Burst Z-Score"]
-    EV --> L4["Katman 4<br/>Empirical Bayes Retention<br/>+ Bounce Freni + Wilson %95 LB<br/>+ Sadece APPROVED Rapor"]
-    L1 & L2 & L4 --> L5["Katman 5<br/>Robust Z-Score (Median+MAD)<br/>+ 4D Online LinUCB Bandit"]
-    L5 --> L6["Katman 6<br/>Zirve Yorgunluğu + Histerezis<br/>+ Yumuşak Çeşitlilik"]
-    L6 --> L7["Katman 7<br/>TrendingSeries (PG) + Redis<br/>+ 'Neden Trend?' Rozetleri"]
-    L7 -->|GET /series/home| FE["Frontend (SeriesFeed.tsx)"]
-    FE -->|POST /series/trending/click (+0.35)<br/>& Bölüm Tamamlama (+1.0)| IMP[("TrendingImpression")]
-    IMP -->|Sonraki 15dk Çalışmada Öğrenir| L5
+    EV["Son 30 Gün Olayları - Bot-Filtreli View, Telemetry, Bookmark, Like, Comment"] --> L1["Katman 1 ve 3: Format-Adil EAU, 1/k√k, 48s Entropi, Hawkes Decay"]
+    L1 --> L2["Katman 2: Diurnal Normalize + Poisson-Gamma Burst Z-Score"]
+    EV --> L4["Katman 4: Empirical Bayes Retention, Bounce Freni, Wilson %95 LB, APPROVED Rapor"]
+    L1 --> L5["Katman 5: Robust Z-Score + 4D Online LinUCB Bandit"]
+    L2 --> L5
+    L4 --> L5
+    L5 --> L6["Katman 6: Zirve Yorgunluğu, Histerezis, Yumuşak Çeşitlilik"]
+    L6 --> L7["Katman 7: TrendingSeries PG + Redis + Neden Trend Rozetleri"]
+    L7 -->|"GET /series/home"| FE["Frontend SeriesFeed"]
+    FE -->|"Tıklama +0.35 / Okuma +1.0"| IMP[("TrendingImpression")]
+    IMP -->|"15dk Döngüde Öğrenir"| L5
 ```
 
 ### İlgili Kaynak Dosyaları

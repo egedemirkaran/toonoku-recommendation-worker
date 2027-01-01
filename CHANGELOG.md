@@ -31,6 +31,9 @@ Biçim [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) standardına ve 
 - **Kapsamlı Repo Dokümantasyonu (`AGENTS.md`, `CHANGELOG.md`, `docs/`):**
   - `AGENTS.md`, `CHANGELOG.md`, `docs/ai-recommendation-algorithm.md`, `docs/trend-algorithm.md` ve `docs/architecture-and-operations.md` eklendi.
 
+### Düzeltilenler (Fixed)
+- **GitHub Mermaid Diyagram Sözdizimi (`2027-01-01 21:10`):** `docs/trend-algorithm.md` ve `docs/ai-recommendation-algorithm.md` içindeki Mermaid kenar etiketlerindeki tırnaksız parantez ve HTML `<br/>` etiketleri GitHub Mermaid parser'ına tam uyumlu tırnaklı sözdizimine çevrildi.
+
 ---
 
 ## [0.3.1] — 2027-01-01 06:57 (+01:00)
