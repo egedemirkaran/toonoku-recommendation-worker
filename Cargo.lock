@@ -2579,37 +2579,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "recommendation-worker"
-version = "0.4.0"
-dependencies = [
- "anyhow",
- "axum",
- "base64 0.22.1",
- "chrono",
- "clap",
- "dotenvy",
- "futures-util",
- "hex",
- "image",
- "lapin",
- "metrics",
- "metrics-exporter-prometheus",
- "recsys-engine",
- "redis",
- "reqwest",
- "secrecy",
- "serde",
- "serde_json",
- "sha2",
- "sqlx",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
- "trend-engine",
-]
-
-[[package]]
 name = "recsys-engine"
 version = "0.4.0"
 dependencies = [
@@ -3645,6 +3614,37 @@ dependencies = [
  "libc",
  "pin-project-lite",
  "tokio",
+]
+
+[[package]]
+name = "toonoku-discovery-engine"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "dotenvy",
+ "futures-util",
+ "hex",
+ "image",
+ "lapin",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "recsys-engine",
+ "redis",
+ "reqwest",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "trend-engine",
 ]
 
 [[package]]

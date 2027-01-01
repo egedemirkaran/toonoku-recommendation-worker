@@ -1,11 +1,11 @@
 [package]
-name = "recommendation-worker"
+name = "toonoku-discovery-engine"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "recommendation-worker"
+name = "toonoku-discovery-engine"
 path = "src/main.rs"
 
 [dependencies]

@@ -25,9 +25,9 @@ use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
 #[command(
-    name = "recommendation-worker",
+    name = "toonoku-discovery-engine",
     version,
-    about = "Toonoku AI Recommendation & Series Profiling Worker (Rust + recsys-engine)"
+    about = "Toonoku Discovery Engine (AI Recommendations + Dynamic Trends)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -77,7 +77,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("recommendation_worker=info,lapin=warn")),
+                .unwrap_or_else(|_| EnvFilter::new("toonoku_discovery_engine=info,lapin=warn")),
         )
         .json()
         .init();
@@ -99,7 +99,7 @@ async fn main() -> Result<()> {
         .context("Failed connecting to Redis")?;
 
     let http_client = reqwest::Client::builder()
-        .user_agent("Toonoku-RecommendationWorker/0.3")
+        .user_agent("Toonoku-DiscoveryEngine/0.4")
         .connect_timeout(Duration::from_secs(10))
         .pool_idle_timeout(Duration::from_secs(60))
         .build()?;

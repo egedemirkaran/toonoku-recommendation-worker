@@ -96,7 +96,7 @@ async fn run_once(
     let mut series_consumer = series_ch
         .basic_consume(
             SERIES_QUEUE.into(),
-            "recommendation-worker-series".into(),
+            "toonoku-discovery-engine-series".into(),
             BasicConsumeOptions::default(),
             FieldTable::default(),
         )
@@ -105,7 +105,7 @@ async fn run_once(
     let mut user_consumer = user_ch
         .basic_consume(
             USER_QUEUE.into(),
-            "recommendation-worker-user".into(),
+            "toonoku-discovery-engine-user".into(),
             BasicConsumeOptions::default(),
             FieldTable::default(),
         )
