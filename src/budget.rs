@@ -9,10 +9,10 @@ use tracing::warn;
 const BUDGET_KEY_PREFIX: &str = "ai:budget:";
 const BUDGET_TTL_SECONDS: u64 = 48 * 3600;
 
-// Gemini 2.5 Flash-Lite pricing ($/1M tokens)
-const FLASH_LITE_INPUT_PER_M: f64 = 0.10;
-const FLASH_LITE_OUTPUT_PER_M: f64 = 0.40;
-const EMBEDDING_INPUT_PER_M: f64 = 0.02;
+// Gemini 3.5 Flash-Lite & gemini-embedding-001 pricing ($/1M tokens)
+const FLASH_LITE_INPUT_PER_M: f64 = 0.30;
+const FLASH_LITE_OUTPUT_PER_M: f64 = 2.50;
+const EMBEDDING_INPUT_PER_M: f64 = 0.15;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DailyBudgetState {

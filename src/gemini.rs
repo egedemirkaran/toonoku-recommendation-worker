@@ -289,7 +289,7 @@ impl GeminiClient {
             "generationConfig": {
                 "responseMimeType": "application/json",
                 "temperature": 0.2,
-                "maxOutputTokens": 850
+                "maxOutputTokens": 1200
             }
         });
 
@@ -425,7 +425,7 @@ impl GeminiClient {
             "generationConfig": {
                 "responseMimeType": "application/json",
                 "temperature": 0.45,
-                "maxOutputTokens": 900
+                "maxOutputTokens": 1400
             }
         });
 

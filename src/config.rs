@@ -39,7 +39,7 @@ impl Config {
             .map(SecretString::from);
 
         let gemini_model =
-            env::var("GEMINI_MODEL").unwrap_or_else(|_| "gemini-2.5-flash-lite".to_string());
+            env::var("GEMINI_MODEL").unwrap_or_else(|_| "gemini-3.5-flash-lite".to_string());
         let gemini_embedding_model = env::var("GEMINI_EMBEDDING_MODEL")
             .unwrap_or_else(|_| "gemini-embedding-001".to_string());
 
